@@ -2,6 +2,8 @@
 
 This is an independent Apple Silicon test build of [iytm 1.0.2](https://github.com/sdogruyol/iytm/tree/2a2c6da156ee390a66771532578c9ff57dc71869). It requires macOS 14.4 or later. The application and the changes to Kilim are written in iyi. The app uses system frameworks directly. It includes no browser, Electron, WebView, separate player or package manager.
 
+This branch is a standalone source preview, not an upstream release. For the existing cross-platform macOS contribution, see [upstream PR #2](https://github.com/sdogruyol/iytm/pull/2). No app archive is published in this fork; build the app locally as described below.
+
 ## Open the app
 
 Unzip the application archive in Finder. Open iytm_Test_1.0.3.app. It can live alongside 1.0.2. This test build starts with an empty library and uses separate settings, cache and export locations. This build has an ad hoc signature. It has no Apple Developer ID or Apple notarisation. Gatekeeper may prevent launch. If you prefer to build a local copy from this source, follow the instructions below. Do not disable Gatekeeper.
@@ -14,7 +16,7 @@ The original home view, mixes, search, albums, artists, radio, queue, likes, pla
 
 The audio backend now feeds stereo float PCM to Audio Queue Services and monitors the default output with Core Audio. The floating player uses a transparent NSPanel. MediaPlayer receives the title, artist, album, artwork and timeline and passes media commands to the main event loop. AppKit provides file panels and opening folders. The library uses an exclusive lock and atomic replacement. Ordinary Finder launches use the Mac application bundle identity. A second command line process pointed at the same library exits if the lock is busy.
 
-All of these features need testing together on macOS. The application was cross compiled on Linux. Actual Mac playback, appearance, media keys, fullscreen behaviour, memory and processor use have not been verified. The 1.0.3 verification used synthetic audio and made no music service requests. See TESTING.md.
+The application was cross compiled on Linux and subsequently tested on an Apple Silicon Mac. Nine of nine offline smoke-test steps passed using a local synthetic audio fixture. In the visible playback samples, CPU averaged 7.85% of one core and median physical memory footprint was 140 MB. This was not a controlled comparison between versions. Hardware media keys, headphone changes, full-screen behaviour, a second display and the full feature matrix still need manual verification. No music service request was made during the offline test. See [TESTING.md](TESTING.md) for the test method.
 
 ## Offline performance tests
 
