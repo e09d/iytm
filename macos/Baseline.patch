@@ -1,0 +1,87 @@
+--- iytm.iyi
++++ iytm.iyi
+@@ -12,6 +12,8 @@
+ module iytm
+ 
+ import github.com/tuntii/kilim
++import iytm/bench
++import std/file::{File}
+ import github.com/tuntii/kilim/kilim/event::{Key}
+ import iytm/search
+ import iytm/engine::{Player, run_engine, run_loader}
+@@ -46,25 +48,38 @@
+   selftest_bmp = Program.env("IYTM_SELFTEST")
+   soak_minutes = (Program.env("IYTM_SOAK") || "").to_i? || 0
+   shots_dir = Program.env("IYTM_SHOTS")
+-  if (selftest_bmp || restore_check || soak_minutes > 0 || shots_dir) && (Program.env("IYTM_DATA").nil? || Program.env("IYTM_MUSIC").nil?)
++  benchmark = Program.env("IYTM_BENCH")
++  local_only = !shots_dir.nil? || !benchmark.nil?
++  if (selftest_bmp || restore_check || soak_minutes > 0 || local_only) && (Program.env("IYTM_DATA").nil? || Program.env("IYTM_MUSIC").nil?)
+     puts "the self-test needs IYTM_DATA and IYTM_MUSIC pointing at scratch places"
+     return 2
+   end
++  tone = ""
++  if mode = benchmark
++    return 2 if shots_dir || restore_check || selftest_bmp || soak_minutes > 0
++    return 2 unless ["idle", "mini", "list", "play", "verify"].includes?(mode)
++    return 2 if File.exists?(Library.default_path)
++    if mode == "play" || mode == "verify"
++      file = File.read?(Program.env("IYTM_BENCH_BODY") || "")
++      return 2 unless file.is_a?(String) && !file.empty?
++      tone = file
++    end
++  end
+   # A second copy would write its own library over this one's.
+   library_path = Library.default_path
+   lease = Iytm::OneCopy.lock(library_path)
+   return 1 if lease.nil?
+   defer lease.close?
+-  library = shots_dir ? shots_library(library_path) : Library.load(library_path)
++  library = benchmark ? Iytm::Bench.library(library_path) : (shots_dir ? shots_library(library_path) : Library.load(library_path))
+   player = Player.new
+   queries = Channel(Iytm::Search::Ask).new(16)
+   long_queries = Channel(Iytm::Search::Ask).new(16)
+-  app = App.new(player, queries, long_queries, library, music_dir, offline: !shots_dir.nil?)
++  app = App.new(player, queries, long_queries, library, music_dir, offline: local_only)
+   # Few at a time, so covers scrolled past are not in front of those shown.
+   cover_asks = Channel(Iytm::Covers::Ask).new(4)
+   covers = Iytm::Covers::Covers.new(cover_asks)
+   app.art = covers
+-  shots_covers(covers) if shots_dir
++  shots_covers(covers) if local_only
+   win = Kilim.window("iytm", 1240, 780, app.root)
+   app.ui = win.ui
+   app.window = win
+@@ -136,7 +151,11 @@
+   end
+   code = 0
+   group do |g|
+-    g.spawn(unit: :new) { run_loader(loads, loaded); nil }
++    if benchmark
++      g.spawn(unit: :new) { Iytm::Bench.answer(loads, loaded, tone); nil }
++    elsif !shots_dir
++      g.spawn(unit: :new) { run_loader(loads, loaded); nil }
++    end
+     # Searches and pages run here, one at a time, so a slow answer never
+     # blocks the window; playlists and artists' lists of songs, read page
+     # after page, in a worker of their own, so nothing waits behind them.
+@@ -158,7 +177,7 @@
+     # Four fetchers, so a page of covers comes in about together. One of them
+     # first brings the covers on disk down to their limit.
+     cover_dir = Iytm::Covers.cache_dir
+-    4.times do |n|
++    (local_only ? 0 : 4).times do |n|
+       g.spawn(unit: :new) do
+         lines = Lines.new
+         Iytm::Covers.prune(cover_dir) if n == 0
+@@ -173,7 +192,9 @@
+       end
+     end
+     app.restore
+-    if sd = shots_dir
++    if scenario = benchmark
++      code = Iytm::Bench.run(win, app, scenario)
++    elsif sd = shots_dir
+       code = shots(win, app, island, sd)
+     elsif restore_check
+       code = selftest_restore(win, app, player)

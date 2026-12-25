@@ -1,0 +1,8 @@
+codec=A_OPUS rate=48000.0 channels=2 private=19B delay=2500000ns
+duration=380004 ms packets=19001 bytes=6080320
+first=0 ms last=380001 ms
+first packet: 320 bytes, TOC 0xfc
+modes: celt=19001 hybrid=0 silk=0 stereo=19001/19001
+configs: 31:19001
+frame-count codes: 0:19001
+partial: 97 cuts ok; whole file demuxed in 9.0 ms

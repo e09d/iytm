@@ -1,3 +1,4 @@
+# Modified for the iytm macOS port, December 2026.
 # What the app remembers between runs: liked songs, the user's own playlists,
 # what was played, the queue and where in it playback stopped, the volume,
 # repeat mode and language. One JSON file, by default
@@ -191,8 +192,8 @@ pub class Library
     if p = Program.env("IYTM_DATA")
       return p
     end
-    base = Program.env("APPDATA") || Program.env("HOME") || "."
-    "#{base}/iytm/library.json"
+    base = Program.env("HOME") || "."
+    "#{base}/Library/Application Support/iytm Test 1.0.3/library.json"
   end
 
   # The library at *path*, or, that file damaged or gone, the copy of it from

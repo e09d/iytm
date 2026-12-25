@@ -2,3 +2,4 @@
 module iytm
 
 require github.com/tuntii/kilim v0.13.1-0.20261223173643-da1c1eb1c688
+replace github.com/tuntii/kilim => ./vendor/kilim

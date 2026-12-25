@@ -1,3 +1,4 @@
+# Modified for the iytm macOS port, December 2026.
 # The window: its widgets, the views (Home, search, artist and album pages,
 # playlists, lyrics, settings), the queue and the player bar, and what the
 # buttons, keys and right-click menus do. Answers from the workers and the
@@ -16,12 +17,11 @@ import github.com/tuntii/kilim/kilim/canvas::{Font, Color}
 import std/time::{Time}
 import std/math::{Math}
 import std/file::{File}
-import std/process::{Process, ChildProcess}
 import std/indexable
 import iytm/music::{Track, clock, shuffled, moved_index, clean_name}
-import iytm/disk::{windows_path}
+import iytm/disk
 import iytm/backup
-import iytm/file_dialog::{Wanted}
+import iytm/file_dialog::{Wanted, choose}
 import iytm/search
 import iytm/home
 import iytm/lyrics
@@ -35,8 +35,8 @@ import iytm/listening::{local_hour}
 import iytm/shelf::{ShelfView, Shelf, ShelfCard}
 import iytm/identity::{region}
 import iytm/version::{VERSION}
-import iytm/covers::{panel_url}
-import iytm/smtc::{PLAYING, PAUSED, STOPPED}
+import iytm/covers
+import iytm/now_playing::{PLAYING, PAUSED, STOPPED}
 import iytm/stream::{unreachable?}
 import iytm/island::{IslandWindow, ISLAND_MODES, ISLAND_OFF, ISLAND_ALWAYS, lyric_at}
 import iytm/media_keys::{MediaKey}
@@ -76,15 +76,15 @@ HOME_PAGE = "https://github.com/sdogruyol/iytm"
 @[SafeReach("set before the first parallel task starts, then only read")]
 KEYS = [
   {"Space", "keys.play"},
-  {"Ctrl+P", "keys.play"},
-  {"Ctrl+N", "keys.next"},
-  {"Ctrl+B", "keys.previous"},
-  {"Ctrl+L", "keys.like"},
-  {"Ctrl+R", "keys.repeat"},
-  {"Ctrl+F", "keys.search"},
-  {"Ctrl+Enter", "keys.play_selected"},
-  {"Ctrl+↑ / Ctrl+↓", "keys.volume"},
-  {"Ctrl+M", "keys.mute"},
+  {"⌘P", "keys.play"},
+  {"⌘N", "keys.next"},
+  {"⌘B", "keys.previous"},
+  {"⌘L", "keys.like"},
+  {"⌘R", "keys.repeat"},
+  {"⌘F", "keys.search"},
+  {"⌘Enter", "keys.play_selected"},
+  {"⌘↑ / ⌘↓", "keys.volume"},
+  {"⌘M", "keys.mute"},
   {"⏯ ⏭ ⏮", "keys.media"},
 ]
 
@@ -103,8 +103,8 @@ pub class App
   @radio_dry : Int32 = 0
   # Media keys handled so far; the self-test counts them.
   getter media_seen : Int32 = 0
-  # Windows' media panel; nil until the window has one.
-  property panel : Iytm::Smtc::Panel? = nil
+  # macOS' media panel; nil until the window has one.
+  property panel : Iytm::NowPlaying::Panel? = nil
   property ui : Context? = nil
   # The window, for its palette and the system's dark mode.
   property window : Kilim::Window::Window? = nil
@@ -113,7 +113,7 @@ pub class App
   getter saves : Channel(Save) = Channel(Save).new(1)
   getter saved : Channel(String) = Channel(String).new(1)
   @writing = false
-  # Windows' file dialogs asked for: iytm.iyi runs the task that shows them
+  # macOS' file dialogs asked for: iytm.iyi runs the task that shows them
   # (run_backups), and brings what came of them to backup_answer.
   getter backups : Channel(Iytm::Backup::Ask) = Channel(Iytm::Backup::Ask).new(1)
   @theme_box : Kilim::Dropdown::Dropdown
@@ -201,7 +201,7 @@ pub class App
   # The rows of the list on the home page or a search for cards: a shelf's
   # name, or a card.
   getter entries : Array(Iytm::Search::Card | String) = [] of Iytm::Search::Card | String
-  # The country YouTube Music answers for: Windows'.
+  # The country YouTube Music answers for: macOS'.
   @gl : String = region
   # The song whose pages are asked for, and which of them to show.
   @looking : Track? = nil
@@ -523,7 +523,7 @@ pub class App
 
   # --- theme ----------------------------------------------------------------
 
-  # Light, dark, or the one Windows is set to; kept in the library.
+  # Light, dark, or the one macOS is set to; kept in the library.
   def set_theme(mode : String) : Nil
     @lib.theme = mode
     @dirty = true
@@ -558,7 +558,7 @@ pub class App
   # The island follows the playing song.
   def show_island(s : Status) : Nil
     i = @island
-    return if i.nil?
+    return if i.nil? || (@lib.island == ISLAND_OFF && !i.wanted)
     t = current_track
     if t.nil? || s.idle
       i.update(@lib.island, "", "", "", "", "", false, false, 0.0, 0.0)
@@ -646,7 +646,7 @@ pub class App
 
   @sheet : Kilim::Css::Stylesheet = Iytm::Style.sheet
 
-  # Windows' settings changed (WM_SETTINGCHANGE): dark mode may have.
+  # macOS' settings changed (WM_SETTINGCHANGE): dark mode may have.
   def system_theme_changed : Nil
     apply_theme if @lib.theme == "system"
     nil
@@ -692,7 +692,7 @@ pub class App
     @theme_desc.text = @tr.t("theme.desc")
     @lang_desc.text = @tr.t("lang.desc")
     @lib_file_label.text = @tr.t("set.library")
-    @lib_file_desc.text = windows_path(@lib.file_path)
+    @lib_file_desc.text = @lib.file_path
     @lib_file_btn.text = "📂  " + @tr.t("set.open")
     @backup_label.text = @tr.t("set.backup")
     @backup_desc.text = @tr.t("set.backup_desc")
@@ -766,11 +766,9 @@ pub class App
     @heading.text
   end
 
-  # A folder or a web page, opened by Windows.
+  # A folder or a web page, opened by macOS.
   def open_path(where : String) : Nil
-    target = where.starts_with?("http") ? where : windows_path(where)
-    child = Process.spawn("explorer", [target])
-    say(@tr.t("info.cannot_open", target), Ink::Error) unless child.is_a?(ChildProcess)
+    say(@tr.t("info.cannot_open", where), Ink::Error) unless Iytm::Identity.open_path(where)
     nil
   end
 
@@ -972,10 +970,13 @@ pub class App
       return
     end
     if l = Iytm::Lyrics.parse(body)
-      @lyrics_cache.clear if @lyrics_cache.size >= 100
+      if @lyrics_cache.size >= 100 && !@lyrics_cache.has_key?(a.lyrics)
+        @lyrics_cache.delete(@lyrics_cache.keys.first)
+      end
       @lyrics_cache[a.lyrics] = l
     else
       @lyrics_none << a.lyrics unless @lyrics_none.includes?(a.lyrics)
+      @lyrics_none.shift if @lyrics_none.size > 100
     end
     if playing && @view == View::Lyrics
       @lyrics_shown = ""
@@ -986,24 +987,33 @@ pub class App
 
   @lyrics_timer : Int32? = nil
 
-  # Has lyrics_tick run while there is a line to follow on show.
+  # The status pulse handles seeks and timing corrections. A one shot
+  # timer handles the next sung line or an unfinished scroll between pulses.
+  @lyrics_due : Time::Span? = nil
   def lyrics_clock : Nil
     w = @window
     return if w.nil?
-    on = !@hidden && @view == View::Lyrics && @lyrics_view.timed?
+    delay = 0
+    if !@hidden && @view == View::Lyrics && @lyrics_view.timed?
+      lyrics_tick
+      s = @last_status
+      delay = @lyrics_view.delay_ms(!s.idle && !s.paused && !s.buffering)
+    end
+    now = Time.monotonic
     if id = @lyrics_timer
-      unless on
-        w.cancel_timer(id)
-        @lyrics_timer = nil
+      if delay > 0 && (due = @lyrics_due) && due > now && (due - now).total_milliseconds <= delay + 5
+        return
       end
-    elsif on
-      @lyrics_timer = w.every(100) { lyrics_tick; nil }
+      w.cancel_timer(id)
+      @lyrics_timer = nil
+    end
+    if delay > 0
+      @lyrics_due = now + Time::Span.milliseconds(delay.to_i64)
+      @lyrics_timer = w.after(delay) { @lyrics_timer = nil; lyrics_clock; nil }
     end
     nil
   end
 
-  # Every 100 ms: where the song is, moved on from the last status by the
-  # time since, so the sung line changes on time.
   def lyrics_tick : Nil
     return unless @view == View::Lyrics && @lyrics_view.timed?
     s = @last_status
@@ -1088,8 +1098,8 @@ pub class App
 
   # Covers that arrived are drawn by the next frame; nothing is laid out anew.
   def covers_arrived : Nil
-    update_tone
-    @root.needs_frame = true
+    update_tone unless @hidden
+    @root.invalidate_paint unless @hidden
     if i = @island
       i.repaint
     end
@@ -1125,8 +1135,10 @@ pub class App
       ListRow.new(t.title, t.byline, key: "#{i}:#{t.id}")
     end
     @main_list.tiles = tiles(tracks)
+    liked = {} of String => Bool
+    @lib.liked.each { |song| liked[song.id] = true } unless tracks.empty?
     @main_list.marks = tracks.map do |t|
-      {t.id == now, @lib.liked?(t.id), t.duration > 0 ? clock(t.duration.to_f) : ""}
+      {t.id == now, liked.has_key?(t.id), t.duration > 0 ? clock(t.duration.to_f) : ""}
     end
     @main_list.selected = sel if sel && sel < tracks.size
     @shuffle_btn.enabled = tracks.size > 1
@@ -1377,7 +1389,7 @@ pub class App
     nil
   end
 
-  # An ask of the search worker, in the window's language and Windows'
+  # An ask of the search worker, in the window's language and macOS'
   # country.
   def ask(query : String, token : String, gen : Int32, list : String = "", radio : String = "", lyrics : String = "",
           page : String = "", song : String = "", kind : String = "", home : Bool = false, visitor : String = "",
@@ -2111,10 +2123,10 @@ pub class App
       end
     end
     if Iytm::Disk.replace(path, body)
-      say(@tr.t("info.export_failed", windows_path(path)), Ink::Error)
+      say(@tr.t("info.export_failed", path), Ink::Error)
       return nil
     end
-    say(@tr.t("info.exported", tracks.size.to_s, windows_path(path)))
+    say(@tr.t("info.exported", tracks.size.to_s, path))
     path
   end
 
@@ -2512,9 +2524,11 @@ pub class App
 
   # One dialog at a time: neither button does anything until it is answered.
   def ask_file(w : Wanted, text : String = "") : Nil
+    path = choose(w)
+    return if path.nil?
     @backup_btn.enabled = false
     @restore_btn.enabled = false
-    @backups.send(Iytm::Backup::Ask.new(w, text))
+    @backups.send(Iytm::Backup::Ask.new(path, w.saving, text))
     nil
   end
 
@@ -2527,7 +2541,7 @@ pub class App
     elsif a.path.empty?
       # Closed without a file.
     elsif a.saving
-      say(@tr.t("info.backed_up", windows_path(a.path)))
+      say(@tr.t("info.backed_up", a.path))
     elsif b = Library.backup(a.text)
       bring(b, a.path)
     else
@@ -2572,7 +2586,7 @@ pub class App
   def restore_backup(b : Library, whole : Bool) : Nil
     note_place(@last_status)
     unless @lib.counts.none? || @lib.set_aside(Time.local.to_s("%Y-%m-%d-%H%M%S"))
-      say(@tr.t("msg.backup_no_copy", windows_path(File.dirname(@lib.file_path))), Ink::Error)
+      say(@tr.t("msg.backup_no_copy", File.dirname(@lib.file_path)), Ink::Error)
       return
     end
     came = whole ? @lib.take(b) : @lib.add(b)
@@ -2607,6 +2621,7 @@ pub class App
   end
 
   def queue_changed : Nil
+    look_soon
     @dirty = true
     refresh_queue
     refresh_main
@@ -2624,6 +2639,25 @@ pub class App
     end
     @queue_list.selected = sel if sel && sel < @queue.size
     @queue_count.text = @tr.songs(@queue.size)
+    queue_heading
+  end
+
+  # A playback advance does not change row keys, order, lengths or covers.
+  def advance_marks(previous : Int32) : Nil
+    [previous, @current].each do |idx|
+      @queue_list.mark_playing(idx, idx == @current) if idx >= 0
+    end
+    queue_heading
+    if cards_view? || @view == View::Lyrics
+      refresh_main
+    else
+      now = playing_id
+      view_tracks.each_with_index { |t, idx| @main_list.mark_playing(idx, t.id == now) }
+    end
+    nil
+  end
+
+  def queue_heading : Nil
     if t = current_track
       @q_cover.set(tile_letter(t.title), t.thumb)
       @q_now_title.text = t.title
@@ -2743,8 +2777,7 @@ pub class App
     nil
   end
 
-  # The engine does what it is told within milliseconds, but the next tick is
-  # up to a quarter of a second away: a button pressed would show it so late.
+  # User commands update promptly, independent of the idle heartbeat.
   def look_soon : Nil
     w = @window
     return if w.nil? || @look_due
@@ -2755,7 +2788,7 @@ pub class App
 
   @look_due = false
 
-  # The playing song and whether it plays, on Windows' media panel.
+  # The playing song and whether it plays, on macOS' media panel.
   def show_panel(s : Status) : Nil
     p = @panel
     return if p.nil?
@@ -2764,7 +2797,7 @@ pub class App
       p.clear
       return
     end
-    p.show(t.id, t.title, t.artist, t.album, panel_url(t.thumb))
+    p.show(t.id, t.title, t.artist, t.album, t.thumb, @art)
     p.state = s.idle ? STOPPED : (s.paused ? PAUSED : PLAYING)
     length = s.duration || t.duration.to_f
     p.timeline(length, s.position || 0.0, !s.idle && !s.paused && !s.buffering)
@@ -2860,7 +2893,39 @@ pub class App
     nil
   end
 
-  # --- every quarter second -------------------------------------------------
+  # One timer for playback, persistence, recovery and memory housekeeping.
+  # Keep the watchdog alive even if a driver stops publishing statuses.
+  property housekeeping : (-> Nil)? = nil
+  @clock_id : Int32? = nil
+  @clock_ms = 0
+
+  def arm_clock : Nil
+    w = @window
+    return if w.nil?
+    s = @last_status
+    ms = s.buffering ? 250 : ((s.idle || s.paused) ? 1000 : (@hidden ? 500 : 250))
+    return if @clock_ms == ms
+    if id = @clock_id
+      w.cancel_timer(id)
+    end
+    @clock_ms = ms
+    @clock_id = w.every(ms) do
+      tick
+      if fn = @housekeeping
+        fn.call
+      end
+      nil
+    end
+    nil
+  end
+
+  def environment_changed : Nil
+    show_island(@last_status)
+    arm_clock
+    nil
+  end
+
+  # --- status updates -------------------------------------------------
 
   # Lyrics kept for a song, as if the worker had sent them (the screenshots).
   def keep_lyrics(id : String, l : Iytm::Lyrics::Lyrics) : Nil
@@ -2912,6 +2977,7 @@ pub class App
     end
     @last_status = s
     @status_at = Time.monotonic
+    arm_clock
     away = unreachable?(s.error)
     if away
       @away_said = true
@@ -2925,9 +2991,9 @@ pub class App
       say(@tr.message(s.error), Ink::Error)
     end
     if s.index != @current && !(s.index < 0 && s.buffering)
+      previous = @current
       @current = s.index
-      refresh_queue
-      refresh_main
+      advance_marks(previous)
       load_lyrics if @view == View::Lyrics
     end
     if (t = current_track) && !s.buffering && !s.paused && (s.position || 0.0) > 0.5 && t.id != @last_played
@@ -2949,13 +3015,27 @@ pub class App
     nil
   end
 
-  # The window is minimised: nobody sees what a tick would write in it, so it
-  # is not written, and nothing is drawn, until it is back.
+  # Suspend only the main surface. The island has an independent lifetime.
   @hidden = false
 
   def hidden=(on : Bool) : Nil
     return if on == @hidden
     @hidden = on
+    if w = @window
+      w.suspended = on
+      if on
+        if id = @tone_timer
+          w.cancel_timer(id)
+          @tone_timer = nil
+          @tone_t = 1.0
+          @main_panel.tone = @tone_to if @tone_to
+        end
+        if art = @art
+          art.retire(w.ui.recording_surface)
+        end
+      end
+    end
+    lyrics_clock if on
     return if on
     show_now(@last_status)
     update_side

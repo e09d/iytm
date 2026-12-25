@@ -1,6 +1,7 @@
+# Modified for the iytm macOS port, December 2026.
 # iytm: a desktop music player written in iyi with kilim. Search calls YouTube
 # Music's InnerTube API on a worker thread (iytm/search.iyi); playback runs on
-# an engine thread that decodes Opus in iyi and plays it through WASAPI
+# an engine thread that decodes Opus in iyi and plays it through Core Audio
 # (iytm/engine.iyi), with tracks fetched on a third (iytm/stream.iyi). Liked
 # songs, history, the queue and the settings live in iytm/store.iyi; the
 # window speaks English or Turkish (iytm/lang.iyi).
@@ -11,19 +12,18 @@
 module iytm
 
 import github.com/tuntii/kilim
+import iytm/bench
+import std/file::{File}
 import github.com/tuntii/kilim/kilim/event::{Key}
 import iytm/search
 import iytm/engine::{Player, run_engine, run_loader}
 import iytm/store::{Library, write_saves}
-import iytm/identity::{take_app_id, show_icon, keep_shortcut}
-import iytm/window_app::{console?}
+import iytm/identity
 import iytm/one_copy
-import iytm/file_dialog
 import iytm/backup::{run_backups}
 import iytm/covers::{Fetched}
-import iytm/smtc::{SMTC_MSG, SMTC_SEEK, button_key}
+import iytm/now_playing::{Panel}
 import iytm/island::{IslandWindow}
-import iytm/media_keys::{decode, register, unregister}
 import iytm/main_window::*
 import iytm/net::{Lines, next_order}
 import iytm/tidy::{Keeper, small_heap}
@@ -38,44 +38,49 @@ def music_dir : String
   if d = Program.env("IYTM_MUSIC")
     return d
   end
-  home = Program.env("USERPROFILE") || Program.env("HOME") || "."
-  "#{home}/Music/iytm"
+  home = Program.env("HOME") || "."
+  "#{home}/Music/iytm Test 1.0.3"
 end
 
 def main : Int32
-  return Iytm::FileDialog.pick if Iytm::FileDialog.picking?
   small_heap
   restore_check = !Program.env("IYTM_SELFTEST_RESTORE").nil?
   selftest_bmp = Program.env("IYTM_SELFTEST")
   soak_minutes = (Program.env("IYTM_SOAK") || "").to_i? || 0
   shots_dir = Program.env("IYTM_SHOTS")
-  if (selftest_bmp || restore_check || soak_minutes > 0 || shots_dir) && (Program.env("IYTM_DATA").nil? || Program.env("IYTM_MUSIC").nil?)
+  benchmark = Program.env("IYTM_BENCH")
+  local_only = !shots_dir.nil? || !benchmark.nil?
+  if (selftest_bmp || restore_check || soak_minutes > 0 || local_only) && (Program.env("IYTM_DATA").nil? || Program.env("IYTM_MUSIC").nil?)
     puts "the self-test needs IYTM_DATA and IYTM_MUSIC pointing at scratch places"
     return 2
   end
+  tone = ""
+  if mode = benchmark
+    return 2 if shots_dir || restore_check || selftest_bmp || soak_minutes > 0
+    return 2 unless ["idle", "mini", "list", "play", "verify"].includes?(mode)
+    return 2 if File.exists?(Library.default_path)
+    if mode == "play" || mode == "verify"
+      file = File.read?(Program.env("IYTM_BENCH_BODY") || "")
+      return 2 unless file.is_a?(String) && !file.empty?
+      tone = file
+    end
+  end
   # A second copy would write its own library over this one's.
   library_path = Library.default_path
-  return 0 unless Iytm::OneCopy.only?(library_path)
-  # Before the window: its media session and taskbar button carry the id.
-  take_app_id
-  library = shots_dir ? shots_library(library_path) : Library.load(library_path)
+  lease = Iytm::OneCopy.lock(library_path)
+  return 1 if lease.nil?
+  defer lease.close?
+  library = benchmark ? Iytm::Bench.library(library_path) : (shots_dir ? shots_library(library_path) : Library.load(library_path))
   player = Player.new
   queries = Channel(Iytm::Search::Ask).new(16)
   long_queries = Channel(Iytm::Search::Ask).new(16)
-  app = App.new(player, queries, long_queries, library, music_dir, offline: !shots_dir.nil?)
+  app = App.new(player, queries, long_queries, library, music_dir, offline: local_only)
   # Few at a time, so covers scrolled past are not in front of those shown.
   cover_asks = Channel(Iytm::Covers::Ask).new(4)
   covers = Iytm::Covers::Covers.new(cover_asks)
   app.art = covers
-  shots_covers(covers) if shots_dir
-  win = Kilim.window("iytm", 1240, 780, app.root)
-  Iytm::OneCopy.mark(win, library_path)
-  show_icon(win)
-  shortcut = keep_shortcut
-  if Program.env("IYTM_VERBOSE")
-    puts "start menu shortcut: #{shortcut}"
-    puts "a console of its own: #{console?}"
-  end
+  shots_covers(covers) if local_only
+  win = Kilim.window("iytm Test 1.0.3", 1240, 780, app.root)
   app.ui = win.ui
   app.window = win
   app.apply_theme
@@ -87,17 +92,16 @@ def main : Int32
   saves = app.saves
   saved = app.saved
   backups = app.backups
-  owner = Iytm::FileDialog.owner(win)
 
   results = win.inbox(Iytm::Search::Answer) { |a| app.show_results(a); nil }
   fetched = win.inbox(Fetched) { |f| covers.arrived(f); nil }
   backed_up = win.inbox(Iytm::Backup::Answer) do |a|
-    Iytm::FileDialog.usable(owner)
     app.backup_answer(a)
     nil
   end
   tidy = Keeper.new(!Program.env("IYTM_MEM").nil?)
-  win.every(250) { app.tick; covers.pump; tidy.tick(app.root.frames); nil }
+  app.housekeeping = -> { covers.pump; tidy.tick(app.root.frames); nil }
+  app.arm_clock
   # IYTM_FPS=1: once a second, the frames drawn and how long they took.
   if Program.env("IYTM_FPS")
     win.every(1000) do
@@ -117,25 +121,27 @@ def main : Int32
   win.shortcut(Key::Up) { app.nudge_volume(5); nil }
   win.shortcut(Key::Down) { app.nudge_volume(-5); nil }
   win.shortcut(Key::M) { app.toggle_mute; nil }
-  # Media keys, also while another window has the focus.
-  media_keys = register(win)
-  # Windows' media panel: the song, and buttons that come as SMTC_MSG.
-  app.panel = Iytm::Smtc::Panel.open(win)
+  panel = Panel.new
+  app.panel = panel
   # The pill at the top of the screen, a second window; drawn from this loop.
   island = IslandWindow.new(win)
   island.art = covers
   island.view.on_act = ->(name : String, at : Float64) { app.island_act(name, at); nil }
   app.island = island
-  win.hook = ->(msg : UInt32, wp : UInt64, lp : Int64) do
-    # WM_SETTINGCHANGE: the system's dark mode may have changed.
-    app.system_theme_changed if msg == 0x001A_u32
-    # WM_SIZE: 1 is minimised, 0 and 2 are on the screen.
-    app.hidden = wp == 1_u64 if msg == 0x0005_u32 && wp <= 2_u64
-    app.panel_seek(wp.to_i32) if msg == SMTC_SEEK
-    k = msg == SMTC_MSG ? button_key(wp) : decode(msg, wp, lp)
-    app.media_key(k) unless k.none?
-    msg == SMTC_MSG || msg == SMTC_SEEK || !k.none?
-  end
+  was_dark = win.system_dark?
+  win.on_environment_change = -> {
+    dark = win.system_dark?
+    app.system_theme_changed if dark != was_dark
+    was_dark = dark
+    app.hidden = Iytm::Identity.hidden?(win)
+    app.environment_changed
+    nil
+  }
+  win.environment_changed unless shots_dir
+  win.on_wake = -> {
+    panel.drain { |key, seek| seek >= 0 ? app.panel_seek(seek) : app.media_key(key) }
+    nil
+  }
 
   # The engine has a thread of its own, not one of those the tasks below share:
   # the device needs feeding every 50 ms, whatever those are doing.
@@ -148,7 +154,11 @@ def main : Int32
   end
   code = 0
   group do |g|
-    g.spawn(unit: :new) { run_loader(loads, loaded); nil }
+    if benchmark
+      g.spawn(unit: :new) { Iytm::Bench.answer(loads, loaded, tone); nil }
+    elsif !shots_dir
+      g.spawn(unit: :new) { run_loader(loads, loaded); nil }
+    end
     # Searches and pages run here, one at a time, so a slow answer never
     # blocks the window; playlists and artists' lists of songs, read page
     # after page, in a worker of their own, so nothing waits behind them.
@@ -166,11 +176,11 @@ def main : Int32
       end
     end
     g.spawn(unit: :new) { write_saves(saves, saved); nil }
-    g.spawn(unit: :new) { run_backups(backups, owner, backed_up); nil }
+    g.spawn(unit: :new) { run_backups(backups, backed_up); nil }
     # Four fetchers, so a page of covers comes in about together. One of them
     # first brings the covers on disk down to their limit.
     cover_dir = Iytm::Covers.cache_dir
-    4.times do |n|
+    (local_only ? 0 : 4).times do |n|
       g.spawn(unit: :new) do
         lines = Lines.new
         Iytm::Covers.prune(cover_dir) if n == 0
@@ -185,18 +195,20 @@ def main : Int32
       end
     end
     app.restore
-    if sd = shots_dir
+    if scenario = benchmark
+      code = Iytm::Bench.run(win, app, scenario)
+    elsif sd = shots_dir
       code = shots(win, app, island, sd)
     elsif restore_check
       code = selftest_restore(win, app, player)
     elsif soak_minutes > 0
       code = soak(win, app, soak_minutes)
     elsif bmp = selftest_bmp
-      code = selftest(win, app, player, bmp, media_keys)
+      code = selftest(win, app, player, bmp)
     else
       win.run
     end
-    unregister(win)
+    panel.close
     island.close
     app.quit
     queries.close
@@ -219,4 +231,4 @@ def main : Int32
   code
 end
 
-exit main
+exit Iytm::Identity.with_pool { main }

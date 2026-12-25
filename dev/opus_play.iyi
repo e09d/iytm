@@ -1,3 +1,4 @@
+# Modified for the iytm macOS port, December 2026.
 module dev/opus_play
 
 import std/file::{File}
@@ -5,11 +6,11 @@ import std/slice::{Bytes}
 import std/time::{Time}
 import std/math::{Math}
 import iytm/audio/webm::{WebmError, demux}
-import iytm/audio/wasapi::{Output}
+import iytm/audio/core_audio::{Output}
 import iytm/opus/packet::{Toc, Mode, PacketError, frames}
 import iytm/opus/celt::{CeltDecoder}
 
-# Plays the Opus WebM at IYTM_WEBM through the iyi decoder and WASAPI, for
+# Plays the Opus WebM at IYTM_WEBM through the iyi decoder and Core Audio, for
 # IYTM_SECONDS seconds (default 10), and reports how much faster than real time
 # the decoding ran.
 def main : Int32

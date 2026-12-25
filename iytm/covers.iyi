@@ -1,3 +1,4 @@
+# Modified for the iytm macOS port, December 2026.
 # Album covers. YouTube Music gives each song a cover address on
 # googleusercontent.com; asked with "=w240-h240-l90-rj" at its end, that
 # server answers with a 240 px JPEG. A song that is a music video has a still
@@ -26,6 +27,7 @@ import iytm/disk
 import github.com/tuntii/kilim/kilim/geom::{Rect}
 import github.com/tuntii/kilim/kilim/image::{Image}
 import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color}
+import github.com/tuntii/kilim/kilim/jpeg::{Picture}
 import iytm/jpeg
 
 # A shelf card shows a cover at 148 px, so 222 device pixels at 150 %.
@@ -100,7 +102,7 @@ pub def small_url(url : String) : String
   url.sub("=w#{SIDE}-h#{SIDE}", "=w#{SMALL}-h#{SMALL}")
 end
 
-# A bigger cover for Windows' media panel, which fetches it itself: a 544 px
+# A bigger cover for macOS media panel, which fetches it itself: a 544 px
 # JPEG for an album cover, the 480x360 still for a video's; "" for none.
 pub def panel_url(thumb : String) : String
   u = cover_url(thumb)
@@ -115,8 +117,8 @@ pub def cache_dir : String
   if p = Program.env("IYTM_DATA")
     return "#{File.dirname(p)}/covers"
   end
-  base = Program.env("LOCALAPPDATA") || Program.env("HOME") || "."
-  "#{base}/iytm/covers"
+  base = Program.env("HOME") || "."
+  "#{base}/Library/Caches/iytm Test 1.0.3/covers"
 end
 
 # The cover's file name: an FNV-1a hash of its address.
@@ -136,19 +138,63 @@ end
 def made(ask : Ask, dir : String, lines : Lines) : Fetched?
   most = 0
   ask.sizes.each { |s| most = s.px if s.px > most }
-  whole = square(fetch(ask.url, most, dir, lines))
-  return nil if whole.nil?
+  data = fetch(ask.url, most, dir, lines)
+  p = Iytm::Jpeg.jpeg?(data) ? Iytm::Jpeg.decode(data) : nil
+  return nil if p.nil?
+  # A single thumbnail can go straight to device size. The tone and
+  # backdrop still use the complete square, including for wide stills.
+  direct = ask.sizes.size == 1 && !ask.tone && !ask.backdrop
+  whole = jpeg_cut(p, direct ? most : 0)
   cuts = [] of Image
   ask.sizes.each { |s| cuts << sized(whole, s) }
   Fetched.new(ask.url, ask.sizes, List.new(cuts), ask.tone ? whole.average_color : nil, ask.backdrop ? veiled(whole) : nil)
 end
 
-# The square cover in a JPEG file's bytes; nil when they are not one.
-def square(data : String) : Image?
-  p = Iytm::Jpeg.jpeg?(data) ? Iytm::Jpeg.decode(data) : nil
-  return nil if p.nil?
-  sq = Iytm::Jpeg.square(p)
-  Image.from_rgba(sq.width, sq.height, sq.rgba)
+# The JPEG decoder emits opaque RGBA. Combine centre cropping, channel
+# conversion and box averaging. Keep Image.scaled for enlargements.
+pub def jpeg_cut(p : Picture, px : Int32) : Image
+  side = Math.min(p.width, p.height)
+  x0 = (p.width - side) // 2
+  y0 = (p.height - side) // 2
+  n = px > 0 && px < side ? px : side
+  src = p.rgba
+  bytes = String.build(n * n * 4) do |io|
+    n.times do |y|
+      top = y0 + y * side // n
+      bottom = y0 + (y + 1) * side // n
+      n.times do |x|
+        left = x0 + x * side // n
+        right = x0 + (x + 1) * side // n
+        if n == side
+          at = (top * p.width + left) * 4
+          io.write_byte(src.byte_at(at + 2))
+          io.write_byte(src.byte_at(at + 1))
+          io.write_byte(src.byte_at(at))
+          io.write_byte(255_u8)
+          next
+        end
+        b = g = r = 0_i64
+        yy = top
+        while yy < bottom
+          at = (yy * p.width + left) * 4
+          stop = at + (right - left) * 4
+          while at < stop
+            r += src.byte_at(at).to_i64
+            g += src.byte_at(at + 1).to_i64
+            b += src.byte_at(at + 2).to_i64
+            at += 4
+          end
+          yy += 1
+        end
+        count = (bottom - top) * (right - left)
+        io.write_byte(((b + count // 2) // count).to_u8)
+        io.write_byte(((g + count // 2) // count).to_u8)
+        io.write_byte(((r + count // 2) // count).to_u8)
+        io.write_byte(255_u8)
+      end
+    end
+  end
+  Image.new(n, n, bytes)
 end
 
 def sized(whole : Image, s : Size) : Image
@@ -186,12 +232,12 @@ def veiled(whole : Image) : Image
 end
 
 # A cover file's bytes, good for *px* pixels a side: from disk (the full size
-# also for a small one), or else from the network, then kept on disk; ""
+# as a fallback for a small one), or else from the network, then kept on disk; ""
 # when neither has it.
 pub def fetch(url : String, px : Int32, dir : String, lines : Lines) : String
   small = px <= SMALL ? small_url(url) : url
-  data = kept(url, dir)
-  data = kept(small, dir) if data.empty? && small != url
+  data = kept(small, dir)
+  data = kept(url, dir) if data.empty? && small != url
   data.empty? ? asked(small, dir, lines) : data
 end
 
@@ -356,6 +402,12 @@ pub class Covers
     pump
   end
 
+  # Retire the hidden window's last frame without affecting the other one.
+  pub def retire(c : Canvas) : Nil
+    @canvases.each_with_index { |x, i| @last[i] = -1_i64 if x.object_id == c.object_id }
+    trim(0)
+  end
+
   def canvas_index(c : Canvas) : Int32
     @canvases.each_with_index { |x, i| return i if x.object_id == c.object_id }
     @canvases << c
@@ -498,12 +550,12 @@ pub class Covers
 
   # Past KEEP_BYTES the cuts drawn least lately go, down to three quarters of
   # it, but none that is on a screen; and the canvases' own copies with them.
-  def trim : Nil
-    return if @bytes <= KEEP_BYTES
+  def trim(limit : Int32 = KEEP_BYTES) : Nil
+    return if @bytes <= limit
     old = [] of Tuple(Int64, Known, Cut)
     @known.each_value { |k| k.cuts.each { |x| old << {x.used, k, x} unless shown?(x) } }
     old.sorted_by { |o| o[0] }.each do |o|
-      break if @bytes <= KEEP_BYTES // 4 * 3
+      break if @bytes <= limit // 4 * 3
       drop(o[1], o[2])
     end
     # What nothing is left of, and nobody waits for, need not be remembered.

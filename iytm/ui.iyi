@@ -353,8 +353,16 @@ pub class Bar < Widget
   pub def value=(v : Float64) : Nil
     v = v.clamp(0.0, 1.0)
     return if v == @value
+    before = @value
     @value = v
-    invalidate unless @dragging
+    # Keep the exact position for seeking. Skip identical half point fills
+    # only while the handle is not exposed. Never suppress either endpoint.
+    w = bounds.w - 2 * INSET
+    return if @dragging
+    if !hovered && !focused && w > 0 && v > 0 && v < 1 && before > 0 && before < 1
+      return if (@painted_value * w * 2).round == (v * w * 2).round
+    end
+    invalidate_paint
   end
 
   pub def enabled=(on : Bool) : Nil
@@ -380,6 +388,7 @@ pub class Bar < Widget
     @dragging ? @drag_value : @value
   end
 
+  @painted_value = -1.0
   INSET = 6_f32
 
   pub def draw(c : Canvas) : Nil
@@ -393,6 +402,7 @@ pub class Bar < Widget
     thick = live ? 6_f32 : 4_f32
     track = Rect.new(x0, cy - thick / 2, w, thick)
     c.fill_round_rect(track, thick / 2, s.border_color)
+    @painted_value = shown
     fw = (w * shown).to_f32
     if fw > 0
       c.push_clip(Rect.new(x0, track.y, fw, thick))
@@ -553,6 +563,14 @@ pub class TrackList < ListView
   # row's right.
   property marks : Array(Tuple(Bool, Bool, String)) = [] of Tuple(Bool, Bool, String)
   property art : Covers? = nil
+
+  pub def mark_playing(i : Int32, playing : Bool) : Nil
+    return if i < 0 || i >= @marks.size
+    mark = @marks[i]
+    return if mark[0] == playing
+    @marks[i] = {playing, mark[1], mark[2]}
+    invalidate_paint
+  end
 
   # A row: its number (a play sign under the pointer), a rounded cover, the
   # title over the artist and album, then ♥ and the length.
@@ -990,6 +1008,7 @@ pub class LyricsView < Widget
   # New lines, or none and a message in their place.
   pub def set(lines : Array(Iytm::Lyrics::Line), message : String) : Nil
     @lines = lines
+    @timed = lines.any? { |l| l.start >= 0 }
     @message = message
     @current = -1
     @offset = 0_f32
@@ -1008,8 +1027,22 @@ pub class LyricsView < Widget
     @current
   end
 
+  @timed = false
+
   pub def timed? : Bool
-    @lines.any? { |l| l.start >= 0 }
+    @timed
+  end
+
+  pub def delay_ms(playing : Bool) : Int32
+    return 100 if @hold_until < 0 && (@target - @offset).abs >= 0.5_f32
+    return 0 unless playing
+    i = @current + 1
+    while i < @lines.size
+      delta = @lines[i].start - @ms
+      return delta if delta > 0
+      i += 1
+    end
+    0
   end
 
   # Where the song is, in milliseconds: picks the line and eases toward it.
@@ -1023,7 +1056,7 @@ pub class LyricsView < Widget
     end
     if cur != @current
       @current = cur
-      invalidate
+      invalidate_paint
     end
     @hold_until = -1 if @hold_until >= 0 && (ms > @hold_until || ms < @hold_until - HOLD - 1000)
     return if @hold_until >= 0 || @layout_w < 0
@@ -1031,7 +1064,7 @@ pub class LyricsView < Widget
     step = @target - @offset
     return if step.abs < 0.5_f32
     @offset = step.abs < 2 ? @target : @offset + step * 0.45_f32
-    invalidate
+    invalidate_paint
   end
 
   def follow_target : Float32

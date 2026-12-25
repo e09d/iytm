@@ -1,0 +1,18 @@
+disk
+disk check ok
+lock
+Exclusive lease survived replacement and was released on close
+library
+library check ok
+backup
+backup check ok
+webm
+partial: 97 cuts ok; whole file demuxed in 0.1 ms
+celt
+loudest band: 2
+net
+net check ok
+jpeg
+jpeg check ok
+cover
+cover check ok: on disk the three used least lately and a half-written file went; in memory the four drawn least lately; a round one has no corners

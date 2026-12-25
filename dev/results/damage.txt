@@ -1,0 +1,2 @@
+Synthetic scene in square points: 824550.0 vs 5720.0
+damage check ok

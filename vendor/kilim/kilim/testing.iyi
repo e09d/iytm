@@ -1,0 +1,131 @@
+# Test helpers: expect/expect_eq and RecordCanvas, which records calls.
+
+module kilim/testing
+
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color, Font}
+import kilim/image::{Image}
+import kilim/clipboard::{Clipboard}
+
+pub def expect(cond : Bool, msg : String) : Nil
+  return if cond
+  puts "FAIL: #{msg}"
+  exit 1
+end
+
+pub def expect_eq(a : T, b : U, msg : String) : Nil forall T, U
+  return if a == b
+  puts "FAIL: #{msg} (#{a.inspect} != #{b.inspect})"
+  exit 1
+end
+
+# Every character is 8 px, line height 16. Writes draw calls to calls.
+pub class RecordCanvas < Canvas
+  getter calls : Array(String) = [] of String
+  # The colour of each call in calls, in the same order (transparent for clips and images).
+  getter colors : Array(Color) = [] of Color
+
+  def record(call : String, c : Color) : Nil
+    @calls << call
+    @colors << c
+  end
+
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    record("fill #{r.x},#{r.y},#{r.w},#{r.h}", c)
+  end
+
+  pub def stroke_rect(r : Rect, c : Color) : Nil
+    record("stroke #{r.x},#{r.y},#{r.w},#{r.h}", c)
+  end
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    record("rfill #{r.x},#{r.y},#{r.w},#{r.h} r#{radius}", c)
+  end
+
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    record("rstroke #{r.x},#{r.y},#{r.w},#{r.h} r#{radius}", c)
+  end
+
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color, width : Float32) : Nil
+    record("rstroke #{r.x},#{r.y},#{r.w},#{r.h} r#{radius} w#{width}", c)
+  end
+
+  pub def line(x1 : Float32, y1 : Float32, x2 : Float32, y2 : Float32, c : Color) : Nil
+    record("line #{x1},#{y1},#{x2},#{y2}", c)
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+    record("text #{x},#{y},#{s}", c)
+  end
+
+  # Text in another font is recorded with its size, and "bold".
+  pub def text(x : Float32, y : Float32, s : String, c : Color, font : Font) : Nil
+    if font.default?
+      text(x, y, s, c)
+    else
+      record("text #{x},#{y},#{s} #{font.size}#{font.bold ? " bold" : ""}", c)
+    end
+  end
+
+  pub def clear_transparent(r : Rect) : Nil
+    record("clear #{r.x},#{r.y},#{r.w},#{r.h}", Color.new(0_u8, 0_u8, 0_u8, 0_u8))
+  end
+
+  pub def forget_image(img : Image) : Nil
+    record("forget #{img.width}x#{img.height}", Color.new(0_u8, 0_u8, 0_u8, 0_u8))
+  end
+
+  # The last image drawn, to check which one it was.
+  getter last_image : Image = Image.new(1, 1, "\0\0\0\0")
+
+  pub def draw_image(img : Image, r : Rect) : Nil
+    @last_image = img
+    record("image #{img.width}x#{img.height} #{r.x},#{r.y},#{r.w},#{r.h}", Color.new(0_u8, 0_u8, 0_u8, 0_u8))
+  end
+
+  pub def measure(s : String) : Size
+    Size.new(s.size * 8_f32, 16_f32)
+  end
+
+  pub def line_height : Float32
+    16_f32
+  end
+
+  pub def push_clip(r : Rect) : Nil
+    record("clip #{r.x},#{r.y},#{r.w},#{r.h}", Color.new(0_u8, 0_u8, 0_u8, 0_u8))
+    @clips << (@clips.empty? ? r : @clips.last.intersect(r))
+  end
+
+  pub def pop_clip : Nil
+    record("unclip", Color.new(0_u8, 0_u8, 0_u8, 0_u8))
+    @clips.pop unless @clips.empty?
+  end
+
+  # No surface size: without a clip everything is visible.
+  pub def visible?(r : Rect) : Bool
+    @clips.empty? || r.overlaps?(@clips.last)
+  end
+
+  @clips : Array(Rect) = [] of Rect
+end
+
+pub class MemoryClipboard < Clipboard
+  # true: set refuses the text, like a clipboard another program holds open.
+  property fail : Bool = false
+
+  def initialize
+    @text = ""
+  end
+
+  pub def get : String
+    @text
+  end
+
+  pub def set(s : String) : Bool
+    return false if @fail
+    @text = s
+    true
+  end
+
+  @text : String
+end

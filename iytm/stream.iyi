@@ -334,17 +334,24 @@ def fetch_missing(lines : Lines, url : String, headers : Hash(String, String), g
   end
   todo = got.missing
   return "" if todo.empty?
-  done = Channel(Done).new(todo.size)
+  # Bound simultaneous requests and results waiting for consumption.
+  # Each cooperative worker owns one lane. Got.put still emits only a
+  # contiguous prefix, including after a failed URL is retried.
+  width = Math.min(4, todo.size)
+  done = Channel(Done).new(width)
   group do |g|
-    todo.each do |k|
-      from = got.froms[k]
-      upto = got.uptos[k]
+    width.times do |lane|
       g.spawn(unit: :same) do
-        part = refuse && upto >= OPEN ? Part.new("", 0_i64, "fetch_failed\tHTTP 403 (simulated)") : get_range(lines, url, headers, from, upto)
-        # Another address may lead to another file, whose bytes do not go
-        # with those already here.
-        changed = part.error.empty? && part.total != got.total
-        done.send(Done.new(k, part.body, changed ? "file_changed" : part.error))
+        i = lane
+        while i < todo.size
+          k = todo[i]
+          from = got.froms[k]
+          upto = got.uptos[k]
+          part = refuse && upto >= OPEN ? Part.new("", 0_i64, "fetch_failed\tHTTP 403 (simulated)") : get_range(lines, url, headers, from, upto)
+          changed = part.error.empty? && part.total != got.total
+          done.send(Done.new(k, part.body, changed ? "file_changed" : part.error))
+          i += width
+        end
         nil
       end
     end

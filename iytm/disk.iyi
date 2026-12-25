@@ -1,9 +1,5 @@
-# The app's file calls: what the system refuses is an answer here, not the
-# end of the app. std's Dir.mkdir_p, File.rename, File.delete, File.touch?
-# and Dir.children panic when Windows refuses: a folder it will not make, a
-# file another program (a virus scanner, a backup) holds open.
-
-@[Unsafe("binds the one kernel32 call that flushes an open file, on the handle its stream holds")]
+# Modified for the iytm macOS port, December 2026.
+@[Unsafe("Flushes file contents to disk before atomic replacement")]
 module iytm/disk
 
 import std/file::{File, IOError}
@@ -11,10 +7,9 @@ import std/dir::{Dir}
 import std/text
 import iytm/attempt::{attempt}
 
-{% if flag?(:win32) %}
-@[Link("kernel32")]
+{% if flag?(:darwin) %}
 lib ::LibIytmDisk
-  fun FlushFileBuffers(handle : Void*) : Int32
+  fun fsync(fd : Int32) : Int32
 end
 {% end %}
 
@@ -56,9 +51,10 @@ def write(path : String, body : String, flush : Bool) : String?
   return io.message if io.is_a?(IOError)
   refused = io.write?(body)
   refused = io.flush? if refused.nil?
-  {% if flag?(:win32) %}
-    if flush && refused.nil?
-      LibIytmDisk.FlushFileBuffers(Pointer(Void).new(io.fd.to_u64))
+  {% if flag?(:darwin) %}
+    if flush && refused.nil? && LibIytmDisk.fsync(io.fd.to_i) != 0
+      io.close?
+      return "fsync failed"
     end
   {% end %}
   closing = io.close?
@@ -83,11 +79,6 @@ end
 # The last part of *path*, the file's own name, whichever way its slashes lean.
 pub def leaf(path : String) : String
   path.gsub('\\', '/').split("/").last
-end
-
-# *path* as Windows writes it.
-pub def windows_path(path : String) : String
-  path.gsub("/", "\\")
 end
 
 # *path*'s time set to now, when the system lets it.

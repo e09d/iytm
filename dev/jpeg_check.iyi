@@ -15,6 +15,8 @@ import std/time::{Time}
 import std/http::{Response}
 import iytm/net
 import iytm/jpeg::{decode, square}
+import iytm/covers::{jpeg_cut}
+import github.com/tuntii/kilim/kilim/image::{Image}
 import github.com/tuntii/kilim/kilim/jpeg::{Picture}
 
 def main : Int32
@@ -57,6 +59,16 @@ def main : Int32
     if refused
       puts "jpeg check FAIL: #{path} decoded, which it must not"
       return 1
+    end
+    crop = square(p)
+    ref_img = Image.from_rgba(crop.width, crop.height, crop.rgba)
+    return 1 unless ref_img
+    [1, 3, 7, 17, 80, crop.width, crop.width + 3].each do |px|
+      actual = jpeg_cut(p, px).scaled(px, px)
+      unless actual.bgra == ref_img.scaled(px, px).bgra
+        puts "JPEG crop mismatch #{path} #{px}"
+        return 1
+      end
     end
     head = String.build(8) do |io|
       io.write_byte((p.width >> 8).to_u8)

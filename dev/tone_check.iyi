@@ -1,8 +1,9 @@
+# Modified for the iytm macOS port, December 2026.
 module dev/tone_check
 
 import std/time::{Time}
 import std/math::{Math}
-import iytm/audio/wasapi::{Output}
+import iytm/audio/core_audio::{Output}
 
 # Plays 1.5 s of a quiet 440 Hz tone and checks the device took it in about that long.
 def main : Int32

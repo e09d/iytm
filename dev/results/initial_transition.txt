@@ -1,0 +1,8 @@
+song 2 followed on with 153 ms of song 1 still queued
+song 3 followed on with 113 ms of song 2 still queued
+song 2 faded in over 973 ms
+song 3 faded in over 980 ms
+three songs: 9112 ms back to back, 8022 ms with a 1 s crossfade
+FAIL the crossfade saved 1090 ms, not about 2000
+  status: Iytm::Engine::Status
+simulated frames 768360

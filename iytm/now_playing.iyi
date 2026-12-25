@@ -1,0 +1,259 @@
+# MPRemoteCommandCenter routes headset and keyboard events. No player or
+# managed collection is passed into Apple's callbacks. The mailbox is an
+# Objective C array changed only on the application's main thread.
+@[Unsafe("AppKit and MediaPlayer bindings including the Apple Blocks ABI for artwork")]
+module iytm/now_playing
+import github.com/tuntii/kilim/kilim/cocoa::*
+import github.com/tuntii/kilim/kilim/image::{Image}
+import iytm/media_keys::{MediaKey}
+import iytm/covers::{Covers}
+import github.com/tuntii/kilim/kilim/mac_window::{post_wake}
+import std/time::{Time}
+
+@[Link(framework: "MediaPlayer")]
+lib ::LibMusicMac
+  fun objc_setAssociatedObject(obj : Void*, key : Void*, value : Void*, policy : UInt64) : Void
+  fun objc_getAssociatedObject(obj : Void*, key : Void*) : Void*
+  fun CGColorSpaceCreateDeviceRGB : Void*
+  fun memcpy(dest : Void*, src : Void*, len : UInt64) : Void*
+  struct Descriptor
+    reserved : UInt64
+    length : UInt64
+    copy_fn : Void*
+    dispose_fn : Void*
+  end
+  struct Handler
+    isa : Void*
+    flags : UInt32
+    reserved : UInt32
+    invoke : Void*
+    descriptor : Descriptor*
+    image : Void*
+  end
+end
+
+pub PLAYING = 1
+pub PAUSED = 2
+pub STOPPED = 3
+
+def symbol(name : String) : Void*
+  LibMac.dlsym(Pointer(Void).new(0xfffffffffffffffe_u64), name.to_unsafe)
+end
+
+def key(name : String) : Void*
+  ptr = symbol(name)
+  ptr.address == 0 ? null : ptr.as(Void**).value
+end
+
+# The descriptor outlives all copies. A block copy retains its NSImage;
+# neither the image nor the descriptor points into the iyi image cache.
+def descriptor : LibMusicMac::Descriptor
+  desc = LibMusicMac::Descriptor.new
+  desc.length = sizeof(LibMusicMac::Handler).to_u64
+  desc.copy_fn = imp(->(dest : LibMusicMac::Handler*, src : LibMusicMac::Handler*) {
+    LibMac.CFRetain(src.value.image)
+    nil
+  })
+  desc.dispose_fn = imp(->(src : LibMusicMac::Handler*) {
+    LibMac.CFRelease(src.value.image)
+    nil
+  })
+  desc
+end
+
+DESCRIPTOR = descriptor
+
+def artwork(image : Image) : Void*
+  w = image.width.to_u64
+  h = image.height.to_u64
+  return null if w == 0 || h == 0 || w * h * 4 != image.bgra.bytesize.to_u64
+  rgb = LibMusicMac.CGColorSpaceCreateDeviceRGB
+  ctx = LibMac.CGBitmapContextCreate(null, w, h, 8_u64, w * 4, rgb, BGRA)
+  LibMac.CGColorSpaceRelease(rgb)
+  return null if ctx.address == 0
+  LibMusicMac.memcpy(LibMac.CGBitmapContextGetData(ctx), image.bgra.to_unsafe.as(Void*), w * h * 4)
+  cg = LibMac.CGBitmapContextCreateImage(ctx)
+  LibMac.CGContextRelease(ctx)
+  return null if cg.address == 0
+  size = LibMac::CGSize.new
+  size.w = w.to_f64
+  size.h = h.to_f64
+  picture = msg(Proc(Void*, Void*, Void*, LibMac::CGSize, Void*)).call(send(cls("NSImage"), "alloc"), sel("initWithCGImage:size:"), cg, size)
+  LibMac.CGImageRelease(cg)
+  return null if picture.address == 0
+  spec = LibMusicMac::Handler.new
+  spec.isa = symbol("_NSConcreteStackBlock")
+  spec.flags = 1_u32 << 25
+  spec.invoke = imp(->(handler : LibMusicMac::Handler*, requested : LibMac::CGSize) { handler.value.image })
+  spec.descriptor = pointerof(DESCRIPTOR)
+  spec.image = picture
+  art = msg(Proc(Void*, Void*, LibMac::CGSize, Void*, Void*)).call(send(cls("MPMediaItemArtwork"), "alloc"), sel("initWithBoundsSize:requestHandler:"), size, pointerof(spec).as(Void*))
+  send(picture, "release")
+  send(art, "autorelease")
+end
+
+def receive_event(target : Void*, method : Void*, event : Void*) : Int64
+  inbox = LibMusicMac.objc_getAssociatedObject(target, method)
+  return 200_i64 if inbox.address == 0
+  msg_any_thread(Proc(Void*, Void*, Void*, Void*, Bool, Nil)).call(target, sel("performSelectorOnMainThread:withObject:waitUntilDone:"), sel("iytmDeliver:"), event, false)
+  0_i64
+end
+
+def number(value : Float64) : Void*
+  msg(Proc(Void*, Void*, Float64, Void*)).call(cls("NSNumber"), sel("numberWithDouble:"), value)
+end
+
+pub class Panel
+  @centre : Void*
+  @info : Void*
+  @target : Void*
+  @events : Void*
+  @commands = [] of Tuple(Void*, MediaKey)
+  @id = ""
+  @has_art = false
+  @dirty = false
+  @last : Time::Span? = nil
+  @position = 0.0
+  @running = false
+  @previous = 0
+  property state : Int32 = STOPPED
+
+  def initialize
+    @centre = send(cls("MPNowPlayingInfoCenter"), "defaultCenter")
+    @info = send(cls("NSMutableDictionary"), "new")
+    @events = send(cls("NSMutableArray"), "new")
+    klass = LibMac.objc_allocateClassPair(cls("NSObject"), "IytmMediaReceiver", 0_u64)
+    action = sel("iytmEvent:")
+    if klass.address != 0
+      LibMac.class_addMethod(klass, action, imp(->(obj : Void*, cmd : Void*, e : Void*) { receive_event(obj, cmd, e) }), "q@:@")
+      # performSelector retains its receiver until delivery. Wake the event
+      # loop after enqueueing so a command cannot race the mailbox drain.
+      LibMac.class_addMethod(klass, sel("iytmDeliver:"), imp(->(obj : Void*, cmd : Void*, e : Void*) {
+        box = LibMusicMac.objc_getAssociatedObject(obj, sel("iytmEvent:"))
+        if box.address != 0
+          send(box, "addObject:", e)
+          post_wake(0_i64)
+        end
+        nil
+      }), "v@:@")
+      LibMac.objc_registerClassPair(klass)
+    else
+      klass = cls("IytmMediaReceiver")
+    end
+    @target = send(klass, "new")
+    LibMusicMac.objc_setAssociatedObject(@target, action, @events, 1_u64)
+    remote = send(cls("MPRemoteCommandCenter"), "sharedCommandCenter")
+    [{"togglePlayPauseCommand", MediaKey::PlayPause}, {"playCommand", MediaKey::Play},
+     {"pauseCommand", MediaKey::Pause}, {"nextTrackCommand", MediaKey::Next},
+     {"previousTrackCommand", MediaKey::Previous}, {"stopCommand", MediaKey::Stop},
+     {"changePlaybackPositionCommand", MediaKey::None}].each do |name, k|
+      cmd = send(remote, name)
+      next if cmd.address == 0
+      msg(Proc(Void*, Void*, Void*, Void*, Nil)).call(cmd, sel("addTarget:action:"), @target, action)
+      send_bool(cmd, "setEnabled:", true)
+      @commands << {cmd, k}
+    end
+  end
+
+  pub def drain(&block : MediaKey, Int32 -> Nil) : Nil
+    while send_i64(@events, "count") > 0
+      event = send(@events, "firstObject")
+      cmd = send(event, "command")
+      @commands.each do |c, k|
+        next unless c == cmd
+        ms = k.none? ? (send_f64(event, "positionTime") * 1000.0).clamp(0.0, 2147483647.0).to_i : -1
+        block.call(k, ms)
+        break
+      end
+      msg(Proc(Void*, Void*, UInt64, Nil)).call(@events, sel("removeObjectAtIndex:"), 0_u64)
+    end
+    nil
+  end
+
+  pub def test_toggle : Nil
+    # Exercise the selector and the same main thread delivery as a headset.
+    klass = LibMac.objc_allocateClassPair(cls("NSObject"), "IytmToggleTest", 0_u64)
+    if klass.address != 0
+      LibMac.class_addMethod(klass, sel("command"), imp(->(v : Void*, s : Void*) {
+        call = msg_any_thread(Proc(Void*, Void*, Void*))
+        call.call(call.call(cls("MPRemoteCommandCenter"), sel("sharedCommandCenter")), sel("togglePlayPauseCommand"))
+      }), "@@:")
+      LibMac.objc_registerClassPair(klass)
+    end
+    event = send(cls("IytmToggleTest"), "new")
+    msg(Proc(Void*, Void*, Void*, Int64)).call(@target, sel("iytmEvent:"), event)
+    send(event, "release")
+    nil
+  end
+
+  def put(name : String, value : Void*) : Nil
+    k = key(name)
+    return if k.address == 0 || value.address == 0
+    msg(Proc(Void*, Void*, Void*, Void*, Nil)).call(@info, sel("setObject:forKey:"), value, k)
+    nil
+  end
+
+  pub def title : String
+    now = send(@centre, "nowPlayingInfo")
+    from_nsstring(send(now, "objectForKey:", key("MPMediaItemPropertyTitle")))
+  end
+
+  pub def show(id : String, title : String, artist : String, album : String, thumb : String, covers : Covers?) : Nil
+    if @id != id
+      @id = id
+      @dirty = true
+      @has_art = false
+      send(@info, "removeAllObjects")
+      put("MPMediaItemPropertyTitle", nsstring(title))
+      put("MPMediaItemPropertyArtist", nsstring(artist))
+      put("MPMediaItemPropertyAlbumTitle", nsstring(album))
+    end
+    if !@has_art && covers && !thumb.empty?
+      if img = covers[thumb]
+        art = artwork(img)
+        put("MPMediaItemPropertyArtwork", art)
+        @dirty = true
+        @has_art = true
+      end
+    end
+    nil
+  end
+
+  pub def timeline(length : Float64, position : Float64, running : Bool) : Nil
+    now = Time.monotonic
+    if (last = @last) && !@dirty && @state == @previous && @running == running
+      elapsed = (now - last).total_milliseconds / 1000.0
+      expected = @position + (running ? elapsed : 0.0)
+      return if (position - expected).abs < 0.45 && (!running || elapsed < 10)
+    end
+    @last = now
+    @running = running
+    @position = position
+    @previous = @state
+    @dirty = false
+    put("MPMediaItemPropertyPlaybackDuration", number(length))
+    put("MPNowPlayingInfoPropertyElapsedPlaybackTime", number(position))
+    put("MPNowPlayingInfoPropertyPlaybackRate", number(running ? 1.0 : 0.0))
+    send(@centre, "setNowPlayingInfo:", @info)
+    msg(Proc(Void*, Void*, UInt64, Nil)).call(@centre, sel("setPlaybackState:"), @state.to_u64)
+    nil
+  end
+
+  pub def clear : Nil
+    return if @id.empty?
+    @id = ""
+    send(@info, "removeAllObjects")
+    send(@centre, "setNowPlayingInfo:", null)
+    msg(Proc(Void*, Void*, UInt64, Nil)).call(@centre, sel("setPlaybackState:"), STOPPED.to_u64)
+    nil
+  end
+
+  pub def close : Nil
+    clear
+    @commands.each { |c, k| send(c, "removeTarget:", @target) }
+    send(@target, "release")
+    send(@events, "release")
+    send(@info, "release")
+    nil
+  end
+end

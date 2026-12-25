@@ -1,3 +1,4 @@
+# Modified for the iytm macOS port, December 2026.
 # Screenshots of the window and the island for review, with no network and no
 # sound card: IYTM_SHOTS=<folder>, with IYTM_DATA and IYTM_MUSIC on scratch
 # places. A made-up library (shots_library) with covers drawn here stands in
@@ -167,23 +168,6 @@ def settle(win : Kilim::Window::Window, n : Int32) : Nil
   nil
 end
 
-# A part of the screen as composed, through dev/screen_shot.ps1.
-def screen(win : Kilim::Window::Window, dir : String, name : String, r : Tuple(Int32, Int32, Int32, Int32), margin : Int32) : Nil
-  script = "dev/screen_shot.ps1"
-  return unless File.exists?(script)
-  x, y, w, h = r
-  child = Process.spawn("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
-    "-X", (x - margin).to_s, "-Y", Math.max(0, y - margin).to_s, "-W", (w + 2 * margin).to_s, "-H", (h + 2 * margin).to_s,
-    "-Out", "#{dir}/#{name}.png"])
-  200.times do
-    break if !child.is_a?(ChildProcess) || child.ended?
-    win.step
-    sleep 30
-  end
-  puts "shot: #{name}"
-  nil
-end
-
 pub def shots(win : Kilim::Window::Window, app : App, island : IslandWindow, dir : String) : Int32
   Dir.mkdir_p(dir)
   win.ui.animations = false
@@ -221,11 +205,9 @@ pub def shots(win : Kilim::Window::Window, app : App, island : IslandWindow, dir
   island.forced = false
   settle(win, 40)
   island.win.screenshot("#{dir}/island-closed.bmp")
-  screen(win, dir, "island-closed-screen", island.rect, 24)
   island.forced = true
   settle(win, 40)
   island.win.screenshot("#{dir}/island-open.bmp")
-  screen(win, dir, "island-open-screen", island.rect, 24)
   puts "shots: done, in #{dir}"
   0
 end

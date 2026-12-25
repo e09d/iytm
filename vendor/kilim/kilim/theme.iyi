@@ -1,0 +1,54 @@
+# Sizes (logical units) and the two palettes.
+
+module kilim/theme
+
+import kilim/canvas::{Color, Palette, DEFAULT_FONT_SIZE}
+
+pub FONT_SIZE = DEFAULT_FONT_SIZE
+pub PADDING = 8_f32
+pub CONTROL_H = 30_f32
+pub CHECK_BOX = 16_f32
+pub SCROLLBAR_W = 6_f32
+pub WHEEL_STEP = 40_f32
+pub TEXTBOX_MIN_W = 120_f32
+# A slider's or progress bar's width when it fits, the slider's thumb and track, a progress bar's height.
+pub SLIDER_W = 160_f32
+pub SLIDER_THUMB_W = 16_f32
+pub SLIDER_THUMB_H = 16_f32
+pub SLIDER_TRACK_H = 4_f32
+pub PROGRESS_H = 8_f32
+# A toggle's track; a radio button's circle; a tab bar's height and its selected tab's underline.
+pub TOGGLE_W = 36_f32
+pub TOGGLE_H = 20_f32
+pub RADIO = 16_f32
+pub TAB_H = 34_f32
+pub TAB_LINE = 2_f32
+# A panel's padding and spacing when none is given.
+pub PANEL_PAD = 12_f32
+pub BLINK_MS = 530
+# How far the pointer moves with the button held before a press becomes a drag.
+pub DRAG_THRESHOLD = 4_f32
+# During a drag, a Scroll scrolls when the pointer is this close to its top or bottom edge,
+# by up to DRAG_SCROLL_STEP per pointer move (more the closer it is).
+pub DRAG_SCROLL_EDGE = 24_f32
+pub DRAG_SCROLL_STEP = 12_f32
+
+pub LIGHT = Palette.light
+pub DARK = Palette.dark
+
+# The light palette's colours, by name. Widgets draw with `c.palette`, which
+# follows the window's palette; these stay for code that wants a fixed colour.
+pub BG = Color.new(250_u8, 250_u8, 252_u8)
+pub FG = Color.new(28_u8, 30_u8, 36_u8)
+pub MUTED = Color.new(120_u8, 124_u8, 134_u8)
+pub BORDER = Color.new(200_u8, 203_u8, 210_u8)
+pub ACCENT = Color.new(37_u8, 99_u8, 235_u8)
+pub BUTTON_BG = Color.new(235_u8, 237_u8, 242_u8)
+pub BUTTON_HOVER = Color.new(224_u8, 228_u8, 238_u8)
+pub BUTTON_PRESSED = Color.new(205_u8, 211_u8, 226_u8)
+pub FOCUS_RING = Color.new(96_u8, 150_u8, 250_u8)
+pub SCROLLBAR = Color.new(170_u8, 174_u8, 184_u8, 200_u8)
+pub POPUP_BG = Color.new(255_u8, 255_u8, 255_u8)
+pub ROW_SELECTED = Color.new(220_u8, 232_u8, 252_u8)
+pub SELECTION = Color.new(191_u8, 214_u8, 255_u8)
+pub SCRIM = Color.new(0_u8, 0_u8, 0_u8, 90_u8)

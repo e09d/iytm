@@ -1,3 +1,4 @@
+# Modified for the iytm macOS port, December 2026.
 # The island: a small black pill at the top middle of the screen that shows
 # the playing song while iytm's window is behind others, as some phones do
 # around their camera. Pointing at it opens it out to the song's cover,
@@ -6,16 +7,8 @@
 # It lies on its song's cover, blurred and darkened, opens with a little
 # spring, and shows the sung line when the lyrics are synced.
 #
-# It is a second kilim window, see-through (a layered window), restyled here
-# through Win32: a popup with no frame that stays above other windows, has no
-# taskbar button and never takes the focus. Its corners and its shadow blend
-# with what is behind it; the window is the island and room for the shadow. Its
-# messages come through the main window's loop (one thread's queue), and it
-# is drawn on WM_PAINT, which InvalidateRect asks for. It runs on the main
-# window's timers: 30 times a second while it shows, 60 while it moves, and
-# not at all while it is hidden.
-
-@[Unsafe("binds user32 and shell32 calls that restyle, place and show the island's window by its handle, and read the pointer and the foreground window")]
+# A second Kilim window draws the island without activating the main window.
+@[Unsafe("Uses AppKit to place the nonactivating panel in screen points")]
 module iytm/island
 
 import std/time::{Time}
@@ -35,48 +28,7 @@ import iytm/music::{clock}
 import iytm/lyrics::{Line}
 import iytm/icons
 
-{% if flag?(:win32) %}
-@[Link("user32")]
-lib ::LibIytmIsland
-  struct Point
-    x : Int32
-    y : Int32
-  end
-
-  struct Rect4
-    left : Int32
-    top : Int32
-    right : Int32
-    bottom : Int32
-  end
-
-  struct MonInfo
-    cb : UInt32
-    monitor : Rect4
-    work : Rect4
-    flags : UInt32
-  end
-
-  fun SetWindowLongPtrW(hwnd : Void*, index : Int32, value : Int64) : Int64
-  fun GetWindowLongPtrW(hwnd : Void*, index : Int32) : Int64
-  fun SetWindowPos(hwnd : Void*, after : Void*, x : Int32, y : Int32, cx : Int32, cy : Int32, flags : UInt32) : Int32
-  fun ShowWindow(hwnd : Void*, cmd : Int32) : Int32
-  fun IsWindowVisible(hwnd : Void*) : Int32
-  fun GetCursorPos(p : Point*) : Int32
-  fun GetWindowRect(hwnd : Void*, r : Rect4*) : Int32
-  fun GetForegroundWindow : Void*
-  fun SetForegroundWindow(hwnd : Void*) : Int32
-  fun IsIconic(hwnd : Void*) : Int32
-  fun MonitorFromWindow(hwnd : Void*, flags : UInt32) : Void*
-  fun GetMonitorInfoW(monitor : Void*, info : MonInfo*) : Int32
-  fun GetDpiForWindow(hwnd : Void*) : UInt32
-end
-
-@[Link("shell32")]
-lib ::LibIytmNotify
-  fun SHQueryUserNotificationState(state : Int32*) : Int32
-end
-{% end %}
+import github.com/tuntii/kilim/kilim/cocoa::*
 
 # When it shows: never, while iytm's window is not in front, or whenever a
 # song is there. Kept in the library as these numbers.
@@ -106,27 +58,6 @@ MOVE_MS = 240.0
 # Opening is a spring and takes longer.
 SPRING_MS = 380.0
 PEEK_MS = 3500.0
-
-GWL_STYLE = -16
-GWL_EXSTYLE = -20
-WS_POPUP = 0x8000_0000_i64
-WS_EX_TOPMOST = 0x0000_0008_i64
-WS_EX_TOOLWINDOW = 0x0000_0080_i64
-WS_EX_APPWINDOW = 0x0004_0000_i64
-WS_EX_NOACTIVATE = 0x0800_0000_i64
-SWP_NOSIZE = 0x0001_u32
-SWP_NOMOVE = 0x0002_u32
-SWP_NOACTIVATE = 0x0010_u32
-SWP_FRAMECHANGED = 0x0020_u32
-SW_HIDE = 0
-SW_SHOWNOACTIVATE = 4
-SW_RESTORE = 9
-MONITOR_DEFAULTTONEAREST = 2_u32
-# SHQueryUserNotificationState: a full-screen app, a full-screen Direct3D
-# app, presentation mode.
-QUNS_BUSY = 2
-QUNS_RUNNING_D3D_FULL_SCREEN = 3
-QUNS_PRESENTATION_MODE = 4
 
 INK = Color.new(12_u8, 12_u8, 16_u8)
 EDGE = Color.new(255_u8, 255_u8, 255_u8, 24_u8)
@@ -432,8 +363,8 @@ pub class IslandWindow
   @placed : Tuple(Int32, Int32, Int32, Int32) = {0, 0, 0, 0}
   @closed : Bool = false
   @opening : Bool = false
-  @slow : Int32? = nil
-  @fast : Int32? = nil
+  @timer : Int32? = nil
+  @period = 0
 
   def initialize(@main : Kilim::Window::Window)
     @view = IslandView.new
@@ -442,22 +373,17 @@ pub class IslandWindow
     @last = Time.monotonic
     @bars_at = @last
     restyle
+    @win.track_panel { schedule(16) if @shown && !@closed; nil }
   end
 
   # A frameless popup above other windows, with no taskbar button, that a
   # click does not bring to the front; it stays layered (see-through).
   def restyle : Nil
     h = @win.handle
-    LibIytmIsland.SetWindowLongPtrW(h, GWL_STYLE, WS_POPUP)
-    ex = LibIytmIsland.GetWindowLongPtrW(h, GWL_EXSTYLE)
-    ex = (ex | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
-    LibIytmIsland.SetWindowLongPtrW(h, GWL_EXSTYLE, ex)
-    LibIytmIsland.SetWindowPos(h, topmost, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    msg(Proc(Void*, Void*, Int64, Nil)).call(h, sel("setLevel:"), 3_i64)
+    # CanJoinAllSpaces | Transient | IgnoresCycle | FullScreenNone
+    msg(Proc(Void*, Void*, UInt64, Nil)).call(h, sel("setCollectionBehavior:"), 593_u64)
     nil
-  end
-
-  def topmost : Void*
-    Pointer(Void).new(0xFFFF_FFFF_FFFF_FFFF_u64)
   end
 
   pub def art=(c : Covers) : Nil
@@ -470,8 +396,6 @@ pub class IslandWindow
                  playing : Bool, liked : Bool, position : Float64, length : Float64, lyric : String = "") : Nil
     return if @closed
     @wanted = wanted?(mode, !id.empty?, main_front?, full_screen?)
-    # 30 frames a second for the meter; the island is small, so it is cheap.
-    @slow = @main.every(33) { frame; nil } if @wanted && @slow.nil?
     if id != @song
       @peek_until = Time.monotonic + Time::Span.milliseconds(PEEK_MS.to_i64) if @wanted && playing && !@song.empty?
       @song = id
@@ -488,31 +412,46 @@ pub class IslandWindow
     v.position = position
     v.length = length
     v.lyric = lyric
-    repaint if changed
+    if @wanted
+      # A status update also checks for screen changes and missed entry
+      # notifications. Only the single frame timer animates the pill.
+      frame if !@shown || @period == 0 || @period > 33 || !playing || @peek_until
+      place if @shown && @period != 16
+      repaint if changed
+    elsif @shown || @timer
+      frame
+    end
     nil
   end
 
   # Something it shows changed, as a cover that came in.
   pub def repaint : Nil
-    LibWin.InvalidateRect(@win.handle, Pointer(LibWin::RectI).new(0_u64), 0) if @shown
+    @win.refresh_panel if @shown
     nil
   end
 
   # Whether iytm's own window is the one in front, not minimized.
   def main_front? : Bool
     h = @main.handle
-    LibIytmIsland.GetForegroundWindow.address == h.address && LibIytmIsland.IsIconic(h) == 0
+    msg(Proc(Void*, Void*, Bool)).call(h, sel("isKeyWindow"))
   end
 
-  # Whether a full-screen app (a game, a video) or a presentation is in front.
   pub def full_screen? : Bool
-    state = 0
-    return false unless LibIytmNotify.SHQueryUserNotificationState(pointerof(state)) == 0
-    state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
+    # AppKit excludes the panel from other applications' fullscreen Spaces.
+    (send_i64(@main.handle, "styleMask") & 16384_i64) != 0
   end
 
   # On its timers: shows or hides it, follows the pointer, moves it open or
   # closed, and moves the bars.
+  def schedule(ms : Int32) : Nil
+    return if ms == @period
+    stop(@timer)
+    @timer = nil
+    @period = ms
+    @timer = @main.every(ms) { frame; nil } if ms > 0
+    nil
+  end
+
   pub def frame : Nil
     return if @closed
     now = Time.monotonic
@@ -520,10 +459,7 @@ pub class IslandWindow
     @last = now
     unless @wanted
       hide if @shown
-      stop(@slow)
-      @slow = nil
-      stop(@fast)
-      @fast = nil
+      schedule(0)
       return
     end
     show unless @shown
@@ -532,17 +468,12 @@ pub class IslandWindow
     @opening = target if @open_p <= 0.0 || @open_p >= 1.0
     step = Math.min(dt, 50.0) / (target ? SPRING_MS : MOVE_MS)
     p = target ? Math.min(1.0, @open_p + step) : Math.max(0.0, @open_p - step)
-    if p != @open_p
-      @open_p = p
-      place
-    end
+    @open_p = p
+    place if p > 0 || @period == 16
     moving = target ? @open_p < 1.0 : @open_p > 0.0
-    if moving && @fast.nil?
-      @fast = @main.every(16) { frame; nil }
-    elsif !moving && !@fast.nil?
-      stop(@fast)
-      @fast = nil
-    end
+    # While paused, only sample inside the panel or during a timed peek.
+    # Pointer tracking restarts the timer as the mouse enters the shadow.
+    schedule(moving ? 16 : (@view.playing ? 33 : ((@inside_since || @open_p > 0 || @peek_until || near_panel?) ? 50 : 0)))
     if @view.playing && (now - @bars_at).total_milliseconds >= 30
       @view.phase += (now - @bars_at).total_milliseconds * 0.008
       @bars_at = now
@@ -583,10 +514,15 @@ pub class IslandWindow
     false
   end
 
+  def near_panel? : Bool
+    pt = msg(Proc(Void*, Void*, LibMac::CGPoint)).call(cls("NSEvent"), sel("mouseLocation"))
+    x, y, w, h = @placed
+    pt.x >= x - SIDE && pt.x <= x + w + SIDE && pt.y >= y - BELOW && pt.y <= y + h + ABOVE
+  end
+
   def pointer_inside? : Bool
     # The island itself, not the shadow's room around it.
-    pt = LibIytmIsland::Point.new
-    return false if LibIytmIsland.GetCursorPos(pointerof(pt)) == 0
+    pt = msg(Proc(Void*, Void*, LibMac::CGPoint)).call(cls("NSEvent"), sel("mouseLocation"))
     x, y, w, h = @placed
     pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h
   end
@@ -598,19 +534,22 @@ pub class IslandWindow
     @inside_last = nil
     @placed = {0, 0, 0, 0}
     place
-    LibIytmIsland.ShowWindow(@win.handle, SW_SHOWNOACTIVATE)
-    LibIytmIsland.SetWindowPos(@win.handle, topmost, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    send(@win.handle, "orderFrontRegardless")
+    repaint
     nil
   end
 
   def hide : Nil
     @shown = false
     @peek_until = nil
-    LibIytmIsland.ShowWindow(@win.handle, SW_HIDE)
+    @win.hide
+    if art = @view.art
+      art.retire(@win.ui.recording_surface)
+    end
     nil
   end
 
-  # The island's rectangle on the screen, in pixels: left, top, width,
+  # The island's rectangle on the screen, in points: left, bottom, width,
   # height (its window is larger, by the room for the shadow).
   pub def rect : Tuple(Int32, Int32, Int32, Int32)
     @placed
@@ -622,41 +561,33 @@ pub class IslandWindow
     e = @opening ? spring(@open_p) : ease(@open_p)
     w = mix(CLOSED_W, OPEN_W, e)
     h = mix(CLOSED_H, OPEN_H, e)
-    dpi = LibIytmIsland.GetDpiForWindow(@main.handle).to_i32
-    dpi = 96 if dpi <= 0
-    d = dpi / 96_f32
-    info = LibIytmIsland::MonInfo.new
-    info.cb = sizeof(LibIytmIsland::MonInfo).to_u32
-    mon = LibIytmIsland.MonitorFromWindow(@main.handle, MONITOR_DEFAULTTONEAREST)
-    return if LibIytmIsland.GetMonitorInfoW(mon, pointerof(info)) == 0
-    work = info.work
-    pw = (w * d).round.to_i
-    ph = (h * d).round.to_i
-    x = work.left + (work.right - work.left - pw) // 2
-    y = work.top + (TOP * d).round.to_i
+    screen = send(@main.handle, "screen")
+    screen = send(cls("NSScreen"), "mainScreen") if screen.address == 0
+    return if screen.address == 0
+    work = get_rect(screen, "visibleFrame")
+    pw = w.round.to_i
+    ph = h.round.to_i
+    x = (work.origin.x + (work.size.w - pw) / 2.0).round.to_i
+    y = (work.origin.y + work.size.h - TOP - ph).round.to_i
     want = {x, y, pw, ph}
     return if want == @placed
     @placed = want
-    sx = (SIDE * d).round.to_i
-    above = (ABOVE * d).round.to_i
-    below = (BELOW * d).round.to_i
-    LibIytmIsland.SetWindowPos(@win.handle, topmost, x - sx, y - above, pw + 2 * sx, ph + above + below, SWP_NOACTIVATE)
+    r = cgrect(x.to_f64 - SIDE, y.to_f64 - BELOW, pw.to_f64 + 2 * SIDE, ph.to_f64 + ABOVE + BELOW)
+    msg(Proc(Void*, Void*, LibMac::CGRect, Bool, Nil)).call(@win.handle, sel("setFrame:display:"), r, true)
+    @win.refresh_panel
     nil
   end
 
-  # Brings iytm's window to the front, restored if it was minimized.
   pub def bring_main : Nil
-    h = @main.handle
-    LibIytmIsland.ShowWindow(h, SW_RESTORE) if LibIytmIsland.IsIconic(h) != 0
-    LibIytmIsland.SetForegroundWindow(h)
+    send(@main.handle, "deminiaturize:", null)
+    @main.show
     nil
   end
 
   pub def close : Nil
     return if @closed
     @closed = true
-    stop(@slow)
-    stop(@fast)
+    schedule(0)
     @win.close
     nil
   end

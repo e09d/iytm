@@ -1,0 +1,151 @@
+# Opt in only. All data belongs to this run, including the synthetic audio.
+@[Unsafe("Darwin getrusage, proc_pid_rusage and AppKit miniaturisation")]
+module iytm/bench
+import std/static_array
+import std/time::{Time}
+import std/file::{File}
+import std/process::{Process}
+import std/list::{List}
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/cocoa::*
+import iytm/lyrics::{Line, Lyrics}
+import iytm/identity
+import iytm/main_window::{App, View}
+import iytm/store::{Library}
+import iytm/shots::{shots_tracks}
+import iytm/music::{Track}
+import iytm/engine::{Loaded}
+
+lib ::LibBench
+  fun proc_pid_rusage(pid : Int32, flavor : Int32, info : Void*) : Int32
+  fun getrusage(who : Int32, info : Void*) : Int32
+end
+
+# Darwin LP64 has two 16 byte timevals at the beginning of rusage.
+# The buffer starts zeroed because tv_usec is only 32 bits.
+def cpu_us : UInt64
+  info = StaticArray(UInt64, 32).new(0_u64)
+  return 0_u64 unless LibBench.getrusage(0, info.to_unsafe.as(Void*)) == 0
+  (info[0] + info[2]) * 1000000_u64 + (info[1] & 0xffffffff_u64) + (info[3] & 0xffffffff_u64)
+end
+
+pub def library(path : String) : Library
+  fresh = Library.new(path)
+  fresh.volume = 5
+  fresh.autoplay = false
+  tracks = shots_tracks
+  p = fresh.create_playlist("90 synthetic tracks")
+  90.times do |i|
+    t = tracks[i % tracks.size]
+    p.add(Track.new("fixture#{i.to_s.rjust(5, '0')}x", "#{t.title} #{i + 1}", t.artist, t.album, 380, t.thumb))
+  end
+  fresh
+end
+
+pub def answer(loads : Channel(String), loaded : Channel(Loaded), data : String) : Nil
+  loop do
+    url = loads.receive
+    break unless url.is_a?(String)
+    loaded.send(Loaded.new(url, List.new([data]), "", true))
+  end
+  nil
+end
+
+# The same native queue, selector, app loop, seek and visibility handlers
+# as the normal player. Only the incoming track bytes are synthetic.
+def verify(win : Kilim::Window::Window, app : App) : Int32
+  panel = app.panel
+  return 2 unless panel
+  app.show_playlist(0)
+  tracks = app.view_tracks
+  return 2 unless tracks.size == 90
+  app.keep_lyrics(tracks[0].id, Lyrics.new([Line.new("opening", 0), Line.new("second", 20000)], "local"))
+  app.play_list(tracks, 0)
+  app.show(View::Lyrics)
+  step = 0
+  valid = true
+  paused_frames = 0
+  win.every(2500) do
+    step += 1
+    s = app.last_status
+    ok = s.alive && !s.idle && !s.buffering && s.error.empty?
+    case step
+    when 1
+      ok = ok && !s.paused && s.index == 0 && panel.title == tracks[0].title
+      panel.test_toggle
+    when 2
+      ok = ok && s.paused
+      app.panel_seek(23000)
+    when 3
+      ok = ok && s.paused && app.lyrics_view.current == 1
+      panel.test_toggle
+    when 4
+      ok = ok && !s.paused && (s.position || 0.0) > 23.0
+      send(win.handle, "miniaturize:", null)
+    when 5
+      ok = ok && Iytm::Identity.hidden?(win)
+      paused_frames = app.root.frames
+    when 6
+      ok = ok && app.root.frames == paused_frames
+    when 7
+      ok = ok && app.root.frames == paused_frames
+      send(win.handle, "deminiaturize:", null)
+      win.show
+    when 8
+      ok = ok && !Iytm::Identity.hidden?(win) && app.root.frames > paused_frames
+      app.following
+    when 9
+      ok = ok && s.index == 1
+      win.closing
+    end
+    puts "Local verification step #{step} passed #{ok}"
+    valid = false unless ok
+    nil
+  end
+  win.run
+  valid && step == 9 ? 0 : 1
+end
+
+# Process CPU over real elapsed time. RUSAGE_INFO_V4 starts with a UUID
+# followed by UInt64 fields. RSS, physical footprint and lifetime peak
+# occupy words 8, 9 and 30. Never infer the footprint from RSS.
+pub def run(win : Kilim::Window::Window, app : App, mode : String) : Int32
+  return verify(win, app) if mode == "verify"
+  playing = mode == "play"
+  if playing || mode == "list"
+    app.show_playlist(0)
+    return 2 unless app.view_tracks.size == 90
+    app.play_list(app.view_tracks, 0) if playing
+  else
+    app.show(View::Settings)
+  end
+  win.ui.focus(nil)
+  win.after(1000) { send(win.handle, "miniaturize:", null); nil } if mode == "mini"
+  n = 0
+  prev = Time.monotonic
+  cpu = cpu_us
+  last = app.root.frames
+  valid = true
+  puts "bench,mode,step,elapsed_ms,cpu_us,rss_bytes,footprint_bytes,peak_bytes,recordings,position_s,hidden,valid"
+  win.every(5000) do
+    now = Time.monotonic
+    used = cpu_us
+    words = StaticArray(UInt64, 64).new(0_u64)
+    ok = LibBench.proc_pid_rusage(Process.pid.to_i, 4, words.to_unsafe.as(Void*)) == 0
+    s = app.last_status
+    hidden = Iytm::Identity.hidden?(win)
+    ok = ok && used > 0 && used >= cpu && hidden == (mode == "mini") && s.alive
+    ok = ok && (playing ? (!s.idle && !s.paused && !s.buffering && (s.position || 0.0) > 0.0 && s.error.empty?) : s.idle)
+    n += 1
+    valid = false if n > 12 && !ok
+    diff = used >= cpu ? used - cpu : 0_u64
+    puts "bench,#{mode},#{n},#{(now - prev).total_milliseconds},#{diff},#{words[8]},#{words[9]},#{words[30]},#{app.root.frames - last},#{s.position || 0.0},#{hidden},#{ok}"
+    prev = now
+    cpu = used
+    last = app.root.frames
+    win.closing if n >= 72
+    nil
+  end
+  win.run
+  valid && n >= 72 ? 0 : 1
+end

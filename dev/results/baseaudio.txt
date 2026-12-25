@@ -1,0 +1,43 @@
+tone
+PASS
+device buffer: 7680 frames
+simulated frames 72000
+played: true, took 1544.0 ms
+fade
+PASS
+three songs: 9153 ms back to back, 7142 ms with a 1 s crossfade
+fade check ok
+simulated frames 768360
+loudness
+PASS
+a peak that comes late raises the song 6 dB a second
+the engine raises a quiet song once it knows its peak, and not when that is turned off
+loudness check ok
+outage
+PASS
+the network is back: the first song is in
+a song that cannot be had is passed over
+outage check ok
+lost
+PASS
+the device went away at 0.96 s, and the song went on from there
+device check ok
+simulated frames 23040
+moved
+PASS
+macOS plays to another device at 1.24 s, and the song went on from there
+device check ok
+simulated frames 23040
+refused
+PASS
+device check ok: Unsupported audio format
+wait
+PASS
+the device opened again and the song plays: at 0.58 s
+device check ok
+simulated frames 28800
+hung
+PASS
+then it answered and played
+device check ok
+simulated frames 28800

@@ -1,0 +1,38 @@
+late response policy ok: ["test9", "test10", "test11"]
+device buffer: 7680 frames
+simulated frames 72000
+played: true, took 1522.0 ms
+song 2 followed on with 133 ms of song 1 still queued
+song 3 followed on with 133 ms of song 2 still queued
+song 2 faded in over 973 ms
+song 3 faded in over 980 ms
+three songs: 9048 ms back to back, 7028 ms with a 1 s crossfade
+fade check ok
+simulated frames 768360
+loud songs come down, quiet ones up as far as their peak allows
+the tone's peak is -17.98 dBFS
+a peak that comes late raises the song 6 dB a second
+the engine raises a quiet song once it knows its peak, and not when that is turned off
+loudness check ok
+5 s without a network: still at the first song, asked for 3 times
+the network is back: the first song is in
+a song that cannot be had is passed over
+outage check ok
+simulated frames 46080
+the device went away at 0.94 s, and the song went on from there
+device check ok
+simulated frames 22080
+simulated frames 61440
+macOS plays to another device at 1.16 s, and the song went on from there
+device check ok
+simulated frames 23040
+device check ok: Unsupported audio format
+no device: “simulated (IYTM_FAKE_NO_DEVICE)”, the song waits at 0
+the device opened again and the song plays: at 0.56 s
+device check ok
+simulated frames 29760
+the engine was silent for 3831 ms while the device hung; commands went in at once
+then it answered and played
+device check ok
+simulated frames 29760
+0

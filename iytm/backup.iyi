@@ -1,25 +1,22 @@
-# The library backed up into a file of the user's choosing, and a backup read
-# from one; Library.backup, #add and #take in iytm/store do the rest of a
-# restore. Both are done in a task of their own: the user takes their time
-# over the dialog, and the disk over the file, and the window waits for
-# neither.
-
+# Modified for the iytm macOS port, December 2026.
+# macOS panels run on the UI thread. File IO stays on the worker.
 module iytm/backup
 
 import std/file::{File}
 import github.com/tuntii/kilim/kilim/inbox::{Inbox}
 import iytm/disk
-import iytm/file_dialog::{Wanted, NoDialog, choose}
+
 
 # Bytes a backup may have. A hundred thousand songs take about 30 million.
 BIGGEST = 64_000_000_i64
 
 # A dialog to show, and the library to write into the file chosen there.
 pub struct Ask
-  getter wanted : Wanted
+  getter path : String
+  getter saving : Bool
   getter text : String
 
-  def initialize(@wanted : Wanted, @text : String = "")
+  def initialize(@path : String, @saving : Bool, @text : String = "")
   end
 end
 
@@ -37,18 +34,11 @@ pub struct Answer
   end
 end
 
-# Shows each dialog asked for over the window *owner*, and does what it was
-# asked for.
-pub def run_backups(asks : Channel(Ask), owner : UInt64, answers : Inbox(Answer)) : Nil
+pub def run_backups(asks : Channel(Ask), answers : Inbox(Answer)) : Nil
   loop do
     case ask = asks.receive
     in Ask
-      saving = ask.wanted.saving
-      case path = choose(ask.wanted, owner)
-      in String   then answers.send(saving ? write(path, ask.text) : read(path))
-      in NoDialog then answers.send(Answer.new(saving, "", "backup_no_dialog\t#{path.why}"))
-      in Nil      then answers.send(Answer.new(saving, ""))
-      end
+      answers.send(ask.saving ? write(ask.path, ask.text) : read(ask.path))
     in ChannelClosed then break
     in Cancelled     then break
     end

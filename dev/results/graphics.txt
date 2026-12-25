@@ -1,0 +1,15 @@
+color_420.jpg: 97x61 in 4.6 ms, within 2 of its reference
+color_422.jpg: 97x61 in 29.6 ms, within 2 of its reference
+color_444.jpg: 97x61 in 15.8 ms, within 3 of its reference
+gray.jpg: 97x61 in 4.9 ms, within 1 of its reference
+progressive.jpg: not decoded, as it must not
+restart.jpg: 97x61 in 9.7 ms, within 2 of its reference
+square: the middle of a wide, a high and an odd picture
+jpeg check ok
+cover check ok: on disk the three used least lately and a half-written file went; in memory the four drawn least lately; a round one has no corners
+Synthetic scene in square points: 824550.0 vs 5720.0
+damage check ok
+Timer model: 1000 ms, 60 callbacks per minute
+Timer model: 500 ms, 120 callbacks per minute
+Timer model: 250 ms, 240 callbacks per minute
+activity check ok

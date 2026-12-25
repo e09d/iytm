@@ -1,7 +1,8 @@
+# Modified for the iytm macOS port, December 2026.
 # Playback. The window talks to a Player, which only passes
 # commands to the engine and keeps the last status it heard back. The engine
 # runs on a thread of its own: it owns the queue, decodes Opus with iytm/opus
-# and keeps the WASAPI buffer full. A task beside it fetches tracks
+# and keeps the Core Audio buffer full. A task beside it fetches tracks
 # (iytm/stream), so a slow address or answer never starves the audio. A
 # track starts as soon as its first part is in, and plays on as the rest
 # arrives.
@@ -20,7 +21,7 @@ import iytm/attempt::{attempt}
 import iytm/net::{next_order}
 import iytm/stream::{Fetched, Session, fetch, unreachable?, turned_down?}
 import iytm/audio/webm::{Demuxer, Demuxed, Packet, WebmError}
-import iytm/audio/wasapi::{Output}
+import iytm/audio/core_audio::{Output}
 import iytm/opus/packet::{Toc, Mode, PacketError, frames}
 import iytm/opus/celt::{CeltDecoder}
 import iytm/loudness::{evened, peak}
@@ -44,10 +45,10 @@ FEED_MS = 50
 REST_MS = 500
 # How often an audio device is tried again while there is none.
 DEVICE_RETRY_MS = 2000_i64
-# How often the engine looks which device Windows plays to; asking takes
+# How often the engine looks which device macOS plays to; asking takes
 # about 0.15 ms.
 FOLLOW_MS = 1000_i64
-# How long Windows gets to settle once a device went away or another took
+# How long macOS gets to settle once a device went away or another took
 # over: the hands-free output of Bluetooth headphones comes up a moment before
 # the one for music, and goes a moment after it.
 SETTLE_MS = 300_i64
@@ -309,8 +310,7 @@ end
 # the quiet tracks measured beside the next fetch.
 pub def run_loader(loads : Channel(String), loaded : Channel(Loaded)) : Nil
   session = Session.new
-  # The visitor id now, before the first track is asked for.
-  attempt { session.visitor(false) }
+  # Resolve the visitor lazily on the first actual request.
   group do |g|
     loop do
       url = next_order(loads, session.lines)
@@ -524,6 +524,13 @@ pub class Track
   end
 end
 
+pub def keep_reply?(urls : Array(String), index : Int32, repeat : Int32, incoming : String, url : String) : Bool
+  return false if index < 0 || index >= urls.size
+  urls[index] == url || urls[index + 1]? == url ||
+    (index > 0 && urls[index - 1] == url) ||
+    (repeat == 1 && urls[0] == url) || (!incoming.empty? && incoming == url)
+end
+
 pub class Engine
   @urls = [] of String
   @index = -1
@@ -553,13 +560,13 @@ pub class Engine
   # When the device was opened, and how many were so far.
   @opened_at : Time::Span = Time.monotonic
   @opens = 0
-  # When to look next whether Windows plays to another, and whether the last
+  # When to look next whether macOS plays to another, and whether the last
   # look said so.
   @follow_at : Time::Span = Time.monotonic
   @moving = false
   # For tests: the first n opens fail (IYTM_FAKE_NO_DEVICE), the device goes
   # away n seconds after it first opens (IYTM_FAKE_DEVICE_LOST; with
-  # IYTM_FAKE_NO_DEVICE it is the opens after that which fail), Windows plays
+  # IYTM_FAKE_NO_DEVICE it is the opens after that which fail), macOS plays
   # to another one n seconds after that (IYTM_FAKE_DEVICE_MOVED), and opening
   # it takes n milliseconds, as a hung driver would (IYTM_FAKE_DEVICE_HANG).
   @fake_fails = (Program.env("IYTM_FAKE_NO_DEVICE") || "").to_i? || 0
@@ -671,7 +678,7 @@ pub class Engine
   end
 
   # The device went away. The song waits where it was heard, and shortly goes
-  # on through the device Windows plays to by then; when none opens, that is
+  # on through the device macOS plays to by then; when none opens, that is
   # said and tried again.
   def lose_device : Nil
     if t = @track
@@ -690,7 +697,7 @@ pub class Engine
     nil
   end
 
-  # Moves the sound to the device Windows plays to, once that is another one:
+  # Moves the sound to the device macOS plays to, once that is another one:
   # the user chose it, or headphones connected. The song would go on where
   # nobody hears it otherwise, as on the virtual output that is all there is
   # for the seconds between two pairs of headphones.
@@ -837,6 +844,7 @@ pub class Engine
     in Op::Load
       stop_audio
       @urls = c.url.empty? ? [] of String : c.url.split("\n")
+      @cache = {} of String => Track if @urls.empty?
       @index = -1
       @track = nil
       if c.n >= 0 && c.n < @urls.size
@@ -1038,6 +1046,9 @@ pub class Engine
       return
     end
     @asked.delete(l.url) if l.done
+    # A delayed reply for an old skip must not open a decoder, restore a
+    # discarded track or report its error on the new track.
+    return unless keep_reply?(@urls, @index, @repeat, @incoming_url, l.url)
     if unreachable?(l.error)
       out_of_reach(l)
       return

@@ -1,0 +1,47 @@
+module dev/activity_check
+import iytm/ui::{Bar, LyricsView, TrackList}
+import iytm/lyrics::{Line}
+import github.com/tuntii/kilim/kilim/timers::{Timers}
+
+def main : Int32
+  v = LyricsView.new
+  v.set([Line.new("intro", 500), Line.new("second", 922), Line.new("third", 5000)], "")
+  v.position = 200
+  return 1 unless v.current == -1 && v.delay_ms(true) == 300
+  v.position = 500
+  return 2 unless v.current == 0 && v.delay_ms(true) == 422
+  v.position = 950
+  return 3 unless v.current == 1 && v.delay_ms(false) == 0
+  v.position = 6000
+  return 4 unless v.current == 2 && v.delay_ms(true) == 0
+  v.position = 505
+  return 5 unless v.current == 0
+  v.set([Line.new("plain")], "")
+  return 6 if v.timed?
+  b = Bar.new
+  b.needs_frame = false
+  b.value = 0.5
+  return 7 unless b.paint_only && !b.needs_frame
+  l = TrackList.new
+  l.marks = Array(Tuple(Bool, Bool, String)).new(90) { |i| {i == 2, i == 3, "0:45"} }
+  l.needs_frame = false
+  l.mark_playing(2, false)
+  l.mark_playing(3, true)
+  return 8 if l.needs_frame || !l.paint_only || l.marks[2][0] || l.marks[3] != {true, true, "0:45"}
+  t = Timers.new
+  calls = 0
+  [100, 250, 500].each { |ms| t.add(ms, true, 0_i64) { calls += 1; nil } }
+  60000.times { |n| t.fire(n.to_i64 + 1) }
+  return 9 unless calls == 960
+  [1000, 500, 250].each do |ms|
+    t = Timers.new
+    calls = 0
+    t.add(ms, true, 0_i64) { calls += 1; nil }
+    60000.times { |n| t.fire(n.to_i64 + 1) }
+    return 10 unless calls == 60000 // ms
+    puts "Timer model: #{ms} ms, #{calls} callbacks per minute"
+  end
+  puts "activity check ok"
+  0
+end
+exit main

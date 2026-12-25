@@ -1,0 +1,38 @@
+module dev/damage_check
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/display_list::{DisplayList}
+
+def draw(c : DisplayList, shade : UInt8, count : Int32) : Nil
+  c.begin(Rect.new(0_f32, 0_f32, 1240_f32, 780_f32))
+  ink = Color.new(shade, 10_u8, 0_u8)
+  c.fill_rect(Rect.new(15_f32, 100_f32, 80_f32, 16_f32), ink)
+  count.times do |i|
+    c.fill_rect(Rect.new(230_f32, 36_f32 + i * 51_f32, 980_f32, 50_f32), Color.new(0_u8, 0_u8, 0_u8))
+  end
+  c.fill_rect(Rect.new(250_f32, 720_f32, 740_f32, 6_f32), ink)
+end
+
+def main : Int32
+  c = DisplayList.new(RecordCanvas.new)
+  draw(c, 1_u8, 12)
+  draw(c, 2_u8, 12)
+  all = c.damage
+  a = c.damage(true)
+  b = c.second
+  return 1 unless all && a && b && !a.overlaps?(b)
+  puts "Synthetic scene in square points: #{all.w * all.h} vs #{a.w * a.h + b.w * b.h}"
+  return 2 unless a.w * a.h + b.w * b.h == 5720
+  draw(c, 2_u8, 12)
+  return 3 if c.damage(true) || c.second
+  draw(c, 2_u8, 11)
+  r = c.damage(true)
+  return 4 unless r && r.contains?(230_f32, 597_f32)
+  c.discard
+  draw(c, 2_u8, 11)
+  return 5 unless c.damage(true)
+  puts "damage check ok"
+  0
+end
+exit main

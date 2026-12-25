@@ -1,10 +1,11 @@
+# Modified for the iytm macOS port, December 2026.
 module dev/device_check
 
 import std/file::{File}
 import std/list::{List}
 import std/time::{Time}
 import iytm/engine::{Player, Status, Loaded, run_engine}
-import iytm/audio/wasapi::{Output}
+import iytm/audio/core_audio::{Output}
 
 # The engine as audio devices come, go and fail: IYTM_WEBM (the tone in
 # dev/fixtures) plays quietly while the device is made to fail as a broken
@@ -14,10 +15,10 @@ import iytm/audio/wasapi::{Output}
 #                             seconds in, plays the song from its start.
 #   IYTM_FAKE_DEVICE_LOST=1   the device goes away a second after it opens;
 #                             the song shortly goes on from there through the
-#                             one Windows plays to, and nothing is said. With
+#                             one macOS plays to, and nothing is said. With
 #                             IYTM_FAKE_NO_DEVICE=1 too none opens at first:
 #                             that is said, and the song waits.
-#   IYTM_FAKE_DEVICE_MOVED=1  a second after the device opens Windows plays to
+#   IYTM_FAKE_DEVICE_MOVED=1  a second after the device opens macOS plays to
 #                             another: the song goes on there.
 #   IYTM_FAKE_DEVICE_HANG=4000  opening it hangs for four seconds: the engine
 #                             is silent meanwhile, and plays once it answers.
@@ -64,7 +65,7 @@ end
 # open, but takes a breakdown for the song's and goes on to the next.
 def refused : Int32
   got = Output.open(48000, 99)
-  unless got.is_a?(String) && got.includes?(" failed: 0x8")
+  unless got.is_a?(String) && got == "Unsupported audio format"
     puts "device check FAIL: 99 channels: #{got.is_a?(String) ? got.inspect : "opened"}"
     return 1
   end
@@ -81,7 +82,7 @@ def steps(player : Player) : Int32
     said = Program.env("IYTM_FAKE_NO_DEVICE") ? "device_lost" : ""
     return 1 unless goes_on?(player, "the device went away", said)
   elsif Program.env("IYTM_FAKE_DEVICE_MOVED")
-    return 1 unless goes_on?(player, "Windows plays to another device", "")
+    return 1 unless goes_on?(player, "macOS plays to another device", "")
   elsif Program.env("IYTM_FAKE_NO_DEVICE")
     return fail(player, "no device was not said") unless wait(player, 30) { |s| s.error.starts_with?("no_device") }
     s = player.status

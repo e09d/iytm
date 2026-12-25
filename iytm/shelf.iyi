@@ -1,3 +1,4 @@
+# Modified for the iytm macOS port, December 2026.
 # Home and card searches as shelves: a title over a row of cover cards that
 # scrolls sideways (Shift+wheel, the arrows shown under the pointer, the
 # keys). A card is selected with a click, played or opened with a
@@ -8,7 +9,7 @@
 # read (App#main_list): an entry there is a shelf's title or a card, in the
 # order the shelves show them, so a card is its entry's index.
 
-@[Unsafe("binds user32's GetKeyState, to read Shift during the wheel: kilim's Wheel event carries no keys")]
+@[Unsafe("uses NSEvent modifierFlags, to read Shift during the wheel: kilim's Wheel event carries no keys")]
 module iytm/shelf
 
 import std/math::{Math}
@@ -22,19 +23,11 @@ import iytm/icons
 import iytm/fit::{fit}
 import iytm/ui::{draw_cover}
 
-{% if flag?(:win32) %}
-@[Link("user32")]
-lib ::LibIytmShelf
-  fun GetKeyState(vk : Int32) : Int16
-end
-{% end %}
+import github.com/tuntii/kilim/kilim/cocoa::{msg, cls, sel}
 
 def shift_down? : Bool
-  {% if flag?(:win32) %}
-    LibIytmShelf.GetKeyState(0x10) < 0
-  {% else %}
-    false
-  {% end %}
+  flags = msg(Proc(Void*, Void*, UInt64)).call(cls("NSEvent"), sel("modifierFlags"))
+  (flags & (1_u64 << 17)) != 0
 end
 
 # The card a key moves to from {shelf, card}, with shelves of *sizes*

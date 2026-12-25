@@ -1,0 +1,28 @@
+# Exercise the exact application lock on disposable data.
+module dev/lock_check
+import iytm/one_copy::{lock}
+import iytm/disk::{replace}
+import std/file::{File}
+
+def main : Int32
+  root = Program.env("IYTM_DIR")
+  return 2 if root.nil? || root.empty?
+  path = "#{root}/lock trial/şarkılar.json"
+  first = lock(path)
+  return 1 if first.nil?
+  return 1 unless lock(path).nil?
+  return 1 if replace(path, "old", true)
+  return 1 if replace(path, "new", true)
+  return 1 unless lock(path).nil? && File.read?(path) == "new"
+  other = lock(path + ".other")
+  return 1 if other.nil?
+  other.close?
+  first.close?
+  reopened = lock(path)
+  return 1 if reopened.nil?
+  reopened.close?
+  puts "Exclusive lease survived replacement and was released on close"
+  0
+end
+
+exit main

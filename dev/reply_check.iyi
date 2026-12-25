@@ -1,0 +1,16 @@
+module dev/reply_check
+import iytm/engine::{keep_reply?}
+def main : Int32
+  urls = Array(String).new(90) { |i| "test#{i}" }
+  kept = urls.select { |u| keep_reply?(urls, 10, 0, "", u) }
+  return 1 unless kept == ["test9", "test10", "test11"]
+  return 2 unless keep_reply?(urls, 89, 1, "", "test0")
+  return 3 unless keep_reply?(urls, 6, 2, "", "test6")
+  return 4 unless keep_reply?(urls, 6, 0, "test21", "test21")
+  return 5 if keep_reply?(urls, -1, 1, "", "test0")
+  urls[28] = urls[0]
+  return 6 unless keep_reply?(urls, 27, 0, "", "test0")
+  puts "late response policy ok: #{kept}"
+  0
+end
+exit main

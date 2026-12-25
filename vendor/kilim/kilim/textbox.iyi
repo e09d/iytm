@@ -1,0 +1,282 @@
+# Single-line text box; scrolling keeps the caret visible.
+
+module kilim/textbox
+
+import std/float
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas}
+import kilim/event::*
+import kilim/widget::*
+import kilim/theme::*
+import kilim/text_edit::{TextEdit}
+
+pub class Textbox < Widget
+  property caret_visible : Bool = true
+  getter scroll_x : Float32 = 0_f32
+
+  def initialize(@placeholder : String = "", text : String = "", @on_change : (String -> Nil)? = nil, @on_submit : (String -> Nil)? = nil)
+    @edit = TextEdit.new
+    @edit.set(text)
+    @canvas = nil
+    @last = text
+    @sizing = Sizing.fill
+  end
+
+  pub def text : String
+    @edit.text
+  end
+
+  pub def text=(s : String) : Nil
+    @edit.set(s)
+    # Not a user edit: remember the text so the next real edit compares against it.
+    @last = @edit.text
+    changed
+  end
+
+  # The caret as a character index.
+  pub def caret : Int32
+    @edit.cursor
+  end
+
+  # Moves the caret to character i (clamped to the text), drops the selection and scrolls
+  # the caret into view. Not a user edit: no on_change.
+  pub def caret=(i : Int32) : Nil
+    @edit.move_to(i, false)
+    changed
+  end
+
+  # The selected text; "" when nothing is selected.
+  pub def selected_text : String
+    @edit.selected_text
+  end
+
+  # Selects the whole text, as Ctrl/Cmd+A does (e.g. when focusing a search field).
+  pub def select_all : Nil
+    @edit.select_all
+    changed
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def wants_text_input? : Bool
+    true
+  end
+
+  pub def focus_changed : Nil
+    @caret_visible = true
+  end
+
+  pub def blink : Nil
+    @caret_visible = !@caret_visible
+    invalidate
+  end
+
+  pub def style_type : String
+    "textbox"
+  end
+
+  pub def part_type : String
+    "textbox"
+  end
+
+  pub def style_parts : Array(String)
+    type_parts
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(style.min_width, style.height)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    @bounds = r
+    @canvas = c
+    adjust_scroll
+  end
+
+  pub def draw(c : Canvas) : Nil
+    s = style
+    draw_shadow(c, bounds, s.radius, s)
+    s.paint_background(c, bounds, s.radius)
+    draw_border(c, bounds, s.radius, s.border_color, s)
+    ty = bounds.y + (bounds.h - c.line_height) / 2
+    c.push_clip(bounds.inset(style.padding.l / 2))
+    if sel = @edit.selection
+      x0 = bounds.x + style.padding.l - @scroll_x
+      xa = x0 + c.measure(@edit.prefix(sel[0])).w
+      xb = x0 + c.measure(@edit.prefix(sel[1])).w
+      c.fill_rect(Rect.new(xa, ty, xb - xa, c.line_height), part_style("selection").background)
+    end
+    if @edit.size == 0
+      c.text(bounds.x + style.padding.l, ty, @placeholder, s.muted)
+    else
+      c.text(bounds.x + style.padding.l - @scroll_x, ty, @edit.text, s.color)
+    end
+    if focused && @caret_visible
+      draw_caret(c, caret_at(c))
+    end
+    c.pop_clip
+  end
+
+  pub def caret_rect : Rect?
+    if c = @canvas
+      return caret_at(c)
+    end
+    nil
+  end
+
+  def caret_at(c : Canvas) : Rect
+    ty = bounds.y + (bounds.h - c.line_height) / 2
+    Rect.new(bounds.x + style.padding.l + c.measure(@edit.before_cursor).w - @scroll_x, ty, 1_f32, c.line_height)
+  end
+
+  # The caret index nearest to logical x (binary search over prefix widths).
+  pub def index_at(x : Float32) : Int32
+    c = @canvas
+    return 0 unless c
+    @edit.index_near(c, 0, @edit.size, x - bounds.x - style.padding.l + @scroll_x)
+  end
+
+  # The index of the character under logical x (not the nearest caret position).
+  def char_at(x : Float32) : Int32
+    i = index_at(x)
+    if c = @canvas
+      i -= 1 if i > 0 && bounds.x + style.padding.l - @scroll_x + c.measure(@edit.prefix(i)).w > x
+    end
+    i
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      if e.clicks >= 2
+        @edit.select_word(char_at(e.x))
+      else
+        @edit.move_to(index_at(e.x), false)
+      end
+      changed
+      true
+    when MouseMove
+      @edit.move_to(index_at(e.x), true)
+      changed
+      true
+    when MouseUp
+      true
+    when TextInput
+      @edit.insert(e.text)
+      changed
+      true
+    when KeyDown
+      case e.key
+      when Key::Backspace
+        @edit.backspace
+      when Key::Delete
+        @edit.delete
+      when Key::Left
+        e.mods.word ? @edit.word_left(e.mods.shift) : @edit.left(e.mods.shift)
+      when Key::Right
+        e.mods.word ? @edit.word_right(e.mods.shift) : @edit.right(e.mods.shift)
+      when Key::Home
+        @edit.home(e.mods.shift)
+      when Key::End
+        @edit.end_(e.mods.shift)
+      when Key::Enter
+        # Without on_submit, Enter belongs to the modal (a Dialog's OK).
+        return false unless f = @on_submit
+        f.call(@edit.text) unless e.repeat
+        return true
+      when Key::C
+        return false unless e.mods.primary
+        ui.clipboard.set(@edit.selected_text) if @edit.selection
+        return true
+      when Key::X
+        return false unless e.mods.primary
+        return true unless @edit.selection
+        # The text goes only once the clipboard holds it.
+        return true unless ui.clipboard.set(@edit.selected_text)
+        @edit.delete_selection
+      when Key::A
+        return false unless e.mods.primary
+        @edit.select_all
+      when Key::Z
+        return false unless e.mods.primary
+        e.mods.shift ? @edit.redo : @edit.undo
+      when Key::Y
+        return false unless e.mods.primary
+        @edit.redo
+      when Key::V
+        return false unless e.mods.primary
+        @edit.insert(one_line(ui.clipboard.get))
+      else
+        return false
+      end
+      changed
+      true
+    else
+      false
+    end
+  end
+
+  # After every edit: caret visible, scroll fixed up, on_change (if the text changed).
+  def changed : Nil
+    @caret_visible = true
+    adjust_scroll
+    invalidate
+    t = @edit.text
+    return if t == @last
+    @last = t
+    if f = @on_change
+      f.call(t)
+    end
+  end
+
+  # The caret x stays within [bounds.x + style.padding.l, bounds.right - style.padding.l].
+  def adjust_scroll : Nil
+    c = @canvas
+    return unless c
+    cx = style.padding.l + c.measure(@edit.before_cursor).w
+    right = bounds.w - style.padding.r
+    @scroll_x = cx - right if cx - @scroll_x > right
+    @scroll_x = cx - style.padding.l if cx - @scroll_x < style.padding.l
+    # Text that got shorter leaves no blank strip on the right while it is scrolled.
+    over = style.padding.l + c.measure(@edit.text).w - right
+    @scroll_x = over if @scroll_x > over
+    @scroll_x = 0_f32 if @scroll_x < 0
+  end
+
+  # "\r\n", "\r", "\n" and tab become a single space; other control characters are dropped.
+  def one_line(s : String) : String
+    cs = [] of Char
+    s.each_char { |ch| cs << ch }
+    String.build do |b|
+      i = 0
+      while i < cs.size
+        ch = cs[i]
+        if ch == '\r' && i + 1 < cs.size && cs[i + 1] == '\n'
+          i += 1
+          b << ' '
+        elsif ch == '\r' || ch == '\n' || ch == '\t'
+          b << ' '
+        elsif !control?(ch)
+          b << ch
+        end
+        i += 1
+      end
+    end
+  end
+
+  # C0, DEL and C1: nothing a text box can show.
+  def control?(ch : Char) : Bool
+    o = ch.ord
+    o < 0x20 || (o >= 0x7f && o < 0xa0)
+  end
+
+  @placeholder : String
+  @on_change : (String -> Nil)?
+  @on_submit : (String -> Nil)?
+  @edit : TextEdit
+  @canvas : Canvas?
+  @last : String
+end

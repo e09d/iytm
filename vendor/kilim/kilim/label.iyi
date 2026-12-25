@@ -1,0 +1,113 @@
+# Read-only text. With wrap: true it breaks into lines that fit the width it gets.
+
+module kilim/label
+
+import std/float
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color, Font}
+import kilim/widget::*
+import kilim/wrap::{Line, wrap}
+import kilim/theme::*
+
+pub class Label < Widget
+  getter text : String
+  # Breaks the text at spaces (and "\n") to fit the label's width; the label grows to
+  # as many lines as that takes. Give it its width: a column, or `fill` in a row. Asked
+  # how wide it wants to be, it says at most TEXTBOX_MIN_W, so a `fit` slot stays narrow.
+  getter wrap : Bool
+
+  # muted: the class `muted`, in the palette's muted colour (captions, hints) unless a
+  # colour is given. A colour or font given here beats the stylesheet's.
+  def initialize(@text : String, color : Color? = nil, @wrap : Bool = false, font : Font? = nil, muted : Bool = false)
+    @color = color
+    @font = font
+    add_class("muted") if muted
+  end
+
+  pub def style_type : String
+    "label"
+  end
+
+  def ink(c : Canvas) : Color
+    @color || style.color
+  end
+
+  # The font it is set in: the one given, else its style's.
+  pub def font : Font
+    @font || style.font
+  end
+
+  pub def font=(f : Font) : Nil
+    @font = f
+    @wrap_w = -1_f32
+    invalidate
+  end
+
+  pub def text=(s : String) : Nil
+    @text = s
+    @wrap_w = -1_f32
+    invalidate
+  end
+
+  pub def wrap=(on : Bool) : Nil
+    @wrap = on
+    @wrap_w = -1_f32
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    f = font
+    m = Size.new(c.measure(@text, f).w, c.line_height(f))
+    return m unless @wrap
+    w = m.w < TEXTBOX_MIN_W ? m.w : TEXTBOX_MIN_W
+    # Until the first layout says how wide it is, one line.
+    n = @wrap_w < 0 || f != @wrap_font ? 1 : @lines.size
+    Size.new(w, n * c.line_height(f))
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    @bounds = r
+    return unless @wrap
+    f = font
+    # A stylesheet can change the font too: the lines are for one width and one font.
+    return if r.w == @wrap_w && f == @wrap_font
+    @wrap_w = r.w
+    @wrap_font = f
+    n = @lines.size
+    @lines = Kilim::Wrap.wrap(c, @text, r.w, f)
+    # More or fewer lines: the parent lays this out again with the new height.
+    invalidate if @lines.size != n || r.h < @lines.size * c.line_height(f)
+  end
+
+  # A new font measures differently at the same width.
+  pub def drop_caches : Nil
+    super
+    @wrap_w = -1_f32
+  end
+
+  pub def draw(c : Canvas) : Nil
+    f = font
+    unless @wrap
+      c.text(bounds.x, bounds.y, @text, ink(c), f)
+      return
+    end
+    lh = c.line_height(f)
+    chars = [] of Char
+    @text.each_char { |ch| chars << ch }
+    y = bounds.y
+    @lines.each do |l|
+      line = Rect.new(bounds.x, y, bounds.w, lh)
+      if c.visible?(line)
+        c.text(bounds.x, y, String.build { |b| (l.start...l.stop).each { |i| b << chars[i] } }, ink(c), f)
+      end
+      y += lh
+    end
+  end
+
+  # nil: the style's.
+  @color : Color?
+  @font : Font?
+  @wrap_font : Font = Font.new
+  @wrap_w : Float32 = -1_f32
+  @lines : Array(Line) = [] of Line
+end

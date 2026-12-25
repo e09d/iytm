@@ -1,0 +1,16 @@
+iytm for macOS
+Community test build 1.0.3 (2), based on iytm 1.0.2
+Original project by Serdar Doğruyol
+https://github.com/sdogruyol/iytm
+2a2c6da156ee390a66771532578c9ff57dc71869
+
+Kilim by Tuntii
+https://github.com/Tuntii/kilim
+da1c1eb1c68851205516f72c6a287efb0ee13298
+
+Both projects are licensed under Apache 2.0. This independent adaptation
+changes the application entry point, audio, window and media integration,
+file handling, settings, tests and packaging. Kilim includes changes to the
+AppKit window, Cocoa declarations and Core Graphics drawing surface.
+This is an unofficial client. Neither the upstream authors nor YouTube or
+Google have reviewed or endorsed this build. See LICENSE and THIRD-PARTY.txt.

@@ -1,0 +1,227 @@
+# macOS adaptation of iytm's Output interface. The engine supplies interleaved
+# float PCM. Each outstanding buffer owns one counter until Core Audio returns it.
+@[Unsafe("AudioToolbox owns the buffers. Callback writes one atomic word with no GC references")]
+module iytm/audio/core_audio
+import std/time::{Time}
+
+@[Link(framework: "AudioToolbox")]
+@[Link(framework: "CoreAudio")]
+lib ::LibIytmAQ
+  struct Format
+    rate : Float64
+    format_id : UInt32
+    flags : UInt32
+    packet_bytes : UInt32
+    packet_frames : UInt32
+    frame_bytes : UInt32
+    channels : UInt32
+    bits : UInt32
+    reserved : UInt32
+  end
+  struct Buffer
+    capacity : UInt32
+    data : Float32*
+    size : UInt32
+    token : Int32*
+    count : UInt32
+    packets : Void*
+    used : UInt32
+  end
+  struct Address
+    selector : UInt32
+    scope : UInt32
+    element : UInt32
+  end
+  fun AudioObjectGetPropertyData(id : UInt32, addr : Address*, qs : UInt32, qualifier : Void*, size : UInt32*, value : UInt32*) : Int32
+  fun AudioQueueNewOutput(fmt : Format*, cb : Void*, data : Void*, loop_ref : Void*, mode : Void*, flags : UInt32, queue : Void**) : Int32
+  fun AudioQueueAllocateBuffer(queue : Void*, size : UInt32, result : Buffer**) : Int32
+  fun AudioQueueEnqueueBuffer(queue : Void*, buffer : Buffer*, count : UInt32, desc : Void*) : Int32
+  fun AudioQueueStart(queue : Void*, time : Void*) : Int32
+  fun AudioQueuePause(queue : Void*) : Int32
+  fun AudioQueueStop(queue : Void*, immediate : UInt8) : Int32
+  fun AudioQueueDispose(queue : Void*, immediate : UInt8) : Int32
+end
+
+def none : Void*
+  Pointer(Void).new(0_u64)
+end
+
+def device : UInt32
+  # kAudioHardwarePropertyDefaultOutputDevice ('dOut'), global scope.
+  addr = LibIytmAQ::Address.new
+  addr.selector = 0x644f7574_u32
+  addr.scope = 0x676c6f62_u32
+  size = 4_u32
+  value = 0_u32
+  code = LibIytmAQ.AudioObjectGetPropertyData(1_u32, pointerof(addr), 0_u32, none, pointerof(size), pointerof(value))
+  code == 0 ? value : 0_u32
+end
+
+SLOTS = 8
+FRAMES = 960
+
+pub class Output
+  getter rate : Int32
+  getter channels : Int32
+  getter buffer_frames : Int32 = SLOTS * FRAMES
+  @buffers = [] of LibIytmAQ::Buffer*
+  @counts = Pointer(Int32).malloc(SLOTS.to_u64)
+  @started = false
+  @queued = 0
+  @bad = false
+  @full_at : Time::Span? = nil
+
+  def initialize(@queue : Void*, @output : UInt32, @rate : Int32, @channels : Int32)
+  end
+
+  pub def self.open(rate : Int32 = 48000, channels : Int32 = 2) : Output | String
+    return "Unsupported audio format" unless channels == 2 && rate > 0
+    id = device
+    return "No output device" if id == 0
+    fmt = LibIytmAQ::Format.new
+    fmt.rate = rate.to_f64
+    fmt.format_id = 0x6c70636d_u32
+    fmt.flags = 9_u32
+    fmt.packet_bytes = fmt.frame_bytes = (channels * 4).to_u32
+    fmt.packet_frames = 1_u32
+    fmt.channels = channels.to_u32
+    fmt.bits = 32_u32
+    q = none
+    cb = ->(context : Void*, queue : Void*, item : LibIytmAQ::Buffer*) {
+      IyiAtomic.store(item.value.token, 0, :sequentially_consistent, false)
+      nil
+    }
+    code = LibIytmAQ.AudioQueueNewOutput(pointerof(fmt), pointerof(cb).as(Void**).value, none, none, none, 0_u32, pointerof(q))
+    return "AudioQueueNewOutput #{code}" unless code == 0
+    speaker = Output.new(q, id, rate, channels)
+    unless speaker.allocate_buffers
+      speaker.close
+      return "AudioQueueAllocateBuffer failed"
+    end
+    speaker
+  end
+
+  def allocate_buffers : Bool
+    SLOTS.times do |i|
+      b = Pointer(LibIytmAQ::Buffer).new(0_u64)
+      return false unless LibIytmAQ.AudioQueueAllocateBuffer(@queue, (FRAMES * @channels * 4).to_u32, pointerof(b)) == 0
+      @counts[i] = 0
+      b.value.token = @counts + i
+      @buffers << b
+    end
+    true
+  end
+
+  pub def default? : Bool
+    device == @output
+  end
+
+  pub def free_frames : Int32
+    return -1 if @bad
+    total = 0
+    vacant = 0
+    SLOTS.times do |i|
+      n = IyiAtomic.load(@counts + i, :sequentially_consistent, false)
+      total += n
+      vacant += 1 if n == 0
+    end
+    @queued = total
+    if vacant == 0 && @started
+      now = Time.monotonic
+      if t = @full_at
+        return -1 if (now - t).total_milliseconds > 1500
+      else
+        @full_at = now
+      end
+    else
+      @full_at = nil
+    end
+    vacant * FRAMES
+  end
+
+  pub def queued_frames : Int32
+    free_frames
+    @queued
+  end
+
+  pub def write(samples : Array(Float32), offset : Int32, frames : Int32) : Bool
+    return false if @bad || offset < 0 || offset + frames * @channels > samples.size
+    done = 0
+    while done < frames
+      slot = 0
+      while slot < SLOTS && IyiAtomic.load(@counts + slot, :sequentially_consistent, false) != 0
+        slot += 1
+      end
+      return false if slot == SLOTS
+      n = frames - done
+      n = FRAMES if n > FRAMES
+      b = @buffers[slot]
+      dst = b.value.data
+      size = n * @channels
+      base = offset + done * @channels
+      size.times { |i| dst[i] = samples[base + i] }
+      b.value.size = (size * 4).to_u32
+      IyiAtomic.store(@counts + slot, n, :sequentially_consistent, false)
+      unless LibIytmAQ.AudioQueueEnqueueBuffer(@queue, b, 0_u32, none) == 0
+        IyiAtomic.store(@counts + slot, 0, :sequentially_consistent, false)
+        return false
+      end
+      done += n
+    end
+    @started || start
+  end
+
+  pub def start : Bool
+    return false if @bad
+    @started = LibIytmAQ.AudioQueueStart(@queue, none) == 0
+  end
+
+  pub def stop : Nil
+    @bad = true if @started && LibIytmAQ.AudioQueuePause(@queue) != 0
+    @started = false
+    @full_at = nil
+  end
+
+  pub def reset : Nil
+    @bad = true unless LibIytmAQ.AudioQueueStop(@queue, 1_u8) == 0
+    @started = false
+    @full_at = nil
+    SLOTS.times { |i| IyiAtomic.store(@counts + i, 0, :sequentially_consistent, false) }
+    @queued = 0
+    nil
+  end
+
+  pub def close : Nil
+    return if @queue.address == 0
+    LibIytmAQ.AudioQueueDispose(@queue, 1_u8)
+    @queue = none
+    @bad = true
+    nil
+  end
+  # Writes all of *samples* (interleaved), waiting for room as the device plays.
+  # false when the device went away.
+  pub def play(samples : Array(Float32)) : Bool
+    total = samples.size // @channels
+    done = 0
+    while done < total
+      free = free_frames
+      return false if free < 0
+      n = free < total - done ? free : total - done
+      if n > 0
+        return false unless write(samples, done * @channels, n)
+        done += n
+      else
+        sleep 10
+      end
+    end
+    true
+  end
+
+  # Waits until everything written has been played, or the device is gone.
+  pub def drain : Nil
+    while free_frames >= 0 && @queued > 0
+      sleep 10
+    end
+    nil
+  end
+end

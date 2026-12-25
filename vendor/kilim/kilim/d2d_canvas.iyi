@@ -1,0 +1,873 @@
+# Direct2D + DirectWrite implementation of Canvas. It draws into a bitmap that keeps
+# the last frame, so only the area that changed is drawn again, and copies all of it
+# to a flip-model DXGI swap chain to show it (see `present`). The target's DPI is
+# 96 * density, so Direct2D takes kilim's logical units (DIPs) directly and
+# scales to pixels itself; DirectWrite lays text out in DIPs too, so sizes do not
+# change with the display scale and need no re-measure.
+
+@[Unsafe("holds Direct2D and DirectWrite COM objects as raw pointers")]
+module kilim/d2d_canvas
+
+import std/float
+import std/math::{Math}
+import std/int
+import std/static_array
+import kilim/win32::*
+import kilim/bmp::{save_bmp}
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color, Font}
+import kilim/image::{Image}
+import kilim/image_cache::{ImageCache}
+import kilim/theme::*
+import kilim/report::{Report}
+
+# The same embedded font as SdlCanvas (Noto Sans Regular, OFL: assets/fonts/OFL.txt),
+# so both backends look alike. Characters it lacks (emoji, CJK) come from
+# DirectWrite's system fallback.
+FONT_DATA     = {{ read_file("#{__DIR__}/../assets/fonts/NotoSans-Regular.ttf") }}
+FONT_FAMILY   = "Noto Sans"
+# Without IDWriteFactory5 (Windows 10 before 1703) the font cannot be loaded from memory.
+SYSTEM_FAMILY = "Segoe UI"
+
+# A laid-out string, reused until evicted (layouts do not depend on colour or target).
+struct TextLayout
+  getter layout : Void*
+  getter size : Size
+
+  def initialize(@layout : Void*, @size : Size)
+  end
+end
+
+# Text layouts kept, the least lately used dropped first.
+LAYOUT_CACHE_MAX = 4096
+
+# D2D1_ANTIALIAS_MODE_ALIASED: crisp pixel edges, same look as SDL_Renderer;
+# PER_PRIMITIVE: smooth curves and slants. Square edges take the first, rounded
+# corners and slanted lines the second.
+ALIASED = 1_u32
+SMOOTH = 0_u32
+
+pub class D2dCanvas < Canvas
+  getter density : Float32
+  # The family text is drawn in: FONT_FAMILY, or SYSTEM_FAMILY if it could not be loaded.
+  getter font_family : String
+
+  def initialize
+    @density = 1_f32
+    @factory = null
+    @dwrite = null
+    @font_loader = null
+    @fonts = null
+    @font_family = SYSTEM_FAMILY
+    @format = null
+    @d3d = null
+    @d3d_context = null
+    @swap = null
+    @bitmap = null
+    @frame = null
+    @ctx = null
+    @ctx_brush = null
+    @pw = 0
+    @ph = 0
+    @target = null
+    @brush = null
+    @w = 0_f32
+    @h = 0_f32
+    @line_h = 0_f32
+    @clips = [] of Rect
+    @layouts = {} of Tuple(String, Float32, Bool) => TextLayout
+    @formats = {} of Tuple(Float32, Bool) => Void*
+    @heights = {} of Tuple(Float32, Bool) => Float32
+    @images = ImageCache.new
+    @lose_device = false
+    # A see-through window's drawing: a DIB with alpha, shown by UpdateLayeredWindow.
+    @layered = false
+    @ltarget = null
+    @lhwnd = null
+    @lmem = null
+    @ldib = null
+    @lold = null
+    @lbits = null
+    # ID2D1Factory1: CreateDevice, for a device context on the swap chain.
+    iid = guid(0xbb12d362_u32, 0xdaee_u16, 0x4b9a_u16, StaticArray[0xaa_u8, 0x1d_u8, 0x14_u8, 0xba_u8, 0x40_u8, 0x1c_u8, 0xfa_u8, 0x1f_u8])
+    hr_fatal(LibD2D.D2D1CreateFactory(0_u32, pointerof(iid), null, pointerof(@factory)), "D2D1CreateFactory")
+    # IDWriteFactory5 if there is one (its vtable starts with IDWriteFactory's), else IDWriteFactory.
+    iid = guid(0x958db99a_u32, 0xbe2a_u16, 0x4f09_u16, StaticArray[0xaf_u8, 0x7d_u8, 0x65_u8, 0x18_u8, 0x98_u8, 0x03_u8, 0xd1_u8, 0xd3_u8])
+    if LibDWrite.DWriteCreateFactory(0_u32, pointerof(iid), pointerof(@dwrite)) >= 0
+      load_font
+    else
+      iid = guid(0xb859ee5a_u32, 0xd838_u16, 0x4b5b_u16, StaticArray[0xa2_u8, 0xe8_u8, 0x1a_u8, 0xdc_u8, 0x7d_u8, 0x93_u8, 0xdb_u8, 0x48_u8])
+      hr_fatal(LibDWrite.DWriteCreateFactory(0_u32, pointerof(iid), pointerof(@dwrite)), "DWriteCreateFactory")
+    end
+    @format = new_format(FONT_SIZE, false)
+    @line_h = layout(" ").size.h
+  end
+
+  # A text format in the family at *size*, regular or bold (weight 700). The
+  # embedded collection has only the regular face: DirectWrite simulates bold.
+  def new_format(size : Float32, bold : Bool) : Void*
+    family = wide(@font_family)
+    locale = wide("en-us")
+    made = null
+    # IDWriteFactory::CreateTextFormat(family, collection, weight, style, stretch, size, locale, out)
+    create = com(Proc(Void*, UInt16*, Void*, UInt32, UInt32, UInt32, Float32, UInt16*, Void**, Int32), slot(@dwrite, 15))
+    hr_fatal(create.call(@dwrite, family.to_unsafe, @fonts, bold ? 700_u32 : 400_u32, 0_u32, 5_u32, size, locale.to_unsafe, pointerof(made)), "CreateTextFormat")
+    # IDWriteTextFormat::SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)
+    com(Proc(Void*, UInt32, Int32), slot(made, 5)).call(made, 1_u32)
+    made
+  end
+
+  # The format for *font*, made on first use and kept until close.
+  def format(font : Font) : Void*
+    return @format if font.default?
+    key = {font.size, font.bold}
+    if f = @formats[key]?
+      return f
+    end
+    f = new_format(font.size, font.bold)
+    @formats[key] = f
+    f
+  end
+
+  # FONT_DATA as a one-font collection in @fonts. On any failure @fonts stays null
+  # and text uses SYSTEM_FAMILY from the system collection.
+  def load_font : Nil
+    # IDWriteFactory5::CreateInMemoryFontFileLoader, IDWriteFactory::RegisterFontFileLoader
+    return if com(Proc(Void*, Void**, Int32), slot(@dwrite, 44)).call(@dwrite, pointerof(@font_loader)) < 0
+    if com(Proc(Void*, Void*, Int32), slot(@dwrite, 13)).call(@dwrite, @font_loader) < 0
+      release(@font_loader)
+      @font_loader = null
+      return
+    end
+    file = builder = set = coll = null
+    # IDWriteInMemoryFontFileLoader::CreateInMemoryFontFileReference(factory, data, size, owner, out);
+    # a null owner makes the loader keep its own copy of the data.
+    ok = com(Proc(Void*, Void*, Void*, UInt32, Void*, Void**, Int32), slot(@font_loader, 4)).call(@font_loader, @dwrite, FONT_DATA.to_unsafe.as(Void*), FONT_DATA.bytesize.to_u32, null, pointerof(file)) >= 0
+    # IDWriteFactory5::CreateFontSetBuilder, IDWriteFontSetBuilder1::AddFontFile, ::CreateFontSet
+    ok = ok && com(Proc(Void*, Void**, Int32), slot(@dwrite, 43)).call(@dwrite, pointerof(builder)) >= 0
+    ok = ok && com(Proc(Void*, Void*, Int32), slot(builder, 7)).call(builder, file) >= 0
+    ok = ok && com(Proc(Void*, Void**, Int32), slot(builder, 6)).call(builder, pointerof(set)) >= 0
+    # IDWriteFactory3::CreateFontCollectionFromFontSet
+    ok = ok && com(Proc(Void*, Void*, Void**, Int32), slot(@dwrite, 37)).call(@dwrite, set, pointerof(coll)) >= 0
+    if ok
+      # IDWriteFontCollection::FindFamilyName: the file must really be that family.
+      name = wide(FONT_FAMILY)
+      index = 0_u32
+      exists = 0
+      com(Proc(Void*, UInt16*, UInt32*, Int32*, Int32), slot(coll, 5)).call(coll, name.to_unsafe, pointerof(index), pointerof(exists))
+      ok = exists != 0
+    end
+    release(file)
+    release(builder)
+    release(set)
+    if ok
+      @fonts = coll
+      @font_family = FONT_FAMILY
+    else
+      release(coll)
+    end
+  end
+
+  pub def attached? : Bool
+    @ctx.address != 0 || @ltarget.address != 0
+  end
+
+  # Creates the device, the window's swap chain and the context drawing into it;
+  # again after the device was lost.
+  pub def attach(hwnd : Void*, pw : Int32, ph : Int32) : Nil
+    @pw = pw < 1 ? 1 : pw
+    @ph = ph < 1 ? 1 : ph
+    # D3D11_CREATE_DEVICE_BGRA_SUPPORT, which Direct2D needs. Without a usable GPU
+    # (CI, some virtual machines) WARP, the software rasterizer, takes over.
+    # -Dkilim_warp tries WARP first: a GPU device loads the graphics driver into
+    # the process, which for a small window costs more memory than the rest.
+    # D3D_DRIVER_TYPE_HARDWARE 1, D3D_DRIVER_TYPE_WARP 5
+    first = ({{ flag?(:kilim_warp) ? 5 : 1 }}).to_u32
+    second = ({{ flag?(:kilim_warp) ? 1 : 5 }}).to_u32
+    levels = Pointer(UInt32).new(0_u64)
+    hr = LibD3D11.D3D11CreateDevice(null, first, null, 0x20_u32, levels, 0_u32, 7_u32, pointerof(@d3d), levels, pointerof(@d3d_context))
+    hr = LibD3D11.D3D11CreateDevice(null, second, null, 0x20_u32, levels, 0_u32, 7_u32, pointerof(@d3d), levels, pointerof(@d3d_context)) if hr < 0
+    hr_fatal(hr, "D3D11CreateDevice")
+    dxgi = query(@d3d, guid(0x54ec77fa_u32, 0x1377_u16, 0x44e6_u16, StaticArray[0x8c_u8, 0x32_u8, 0x88_u8, 0xfd_u8, 0x5f_u8, 0x44_u8, 0xc8_u8, 0x4c_u8]), "IDXGIDevice")
+    device = null
+    # ID2D1Factory1::CreateDevice, ID2D1Device::CreateDeviceContext
+    hr_fatal(com(Proc(Void*, Void*, Void**, Int32), slot(@factory, 17)).call(@factory, dxgi, pointerof(device)), "ID2D1Factory1::CreateDevice")
+    hr_fatal(com(Proc(Void*, UInt32, Void**, Int32), slot(device, 4)).call(device, 0_u32, pointerof(@ctx)), "CreateDeviceContext")
+    release(device)
+    # The DXGI factory that made the device's adapter: IDXGIDevice::GetAdapter, IDXGIObject::GetParent.
+    adapter = factory = null
+    hr_fatal(com(Proc(Void*, Void**, Int32), slot(dxgi, 7)).call(dxgi, pointerof(adapter)), "GetAdapter")
+    iid = guid(0x50c83a1c_u32, 0xe072_u16, 0x4c48_u16, StaticArray[0x87_u8, 0xb0_u8, 0x36_u8, 0x30_u8, 0xfa_u8, 0x36_u8, 0xa6_u8, 0xd0_u8])
+    hr_fatal(com(Proc(Void*, LibD2D::Guid*, Void**, Int32), slot(adapter, 6)).call(adapter, pointerof(iid), pointerof(factory)), "IDXGIFactory2")
+    release(adapter)
+    release(dxgi)
+    desc = LibD2D::SwapChainDesc1.new
+    desc.width = @pw.to_u32
+    desc.height = @ph.to_u32
+    desc.format = 87_u32          # DXGI_FORMAT_B8G8R8A8_UNORM
+    desc.sample_count = 1_u32
+    desc.usage = 0x20_u32         # DXGI_USAGE_RENDER_TARGET_OUTPUT
+    desc.buffer_count = 2_u32
+    desc.scaling = 1_u32          # DXGI_SCALING_NONE: a live resize does not stretch the old frame
+    desc.swap_effect = 3_u32      # DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+    desc.alpha_mode = 3_u32       # DXGI_ALPHA_MODE_IGNORE
+    # IDXGIFactory2::CreateSwapChainForHwnd, IDXGIFactory::MakeWindowAssociation(DXGI_MWA_NO_ALT_ENTER)
+    create = com(Proc(Void*, Void*, Void*, LibD2D::SwapChainDesc1*, Void*, Void*, Void**, Int32), slot(factory, 15))
+    hr_fatal(create.call(factory, @d3d, hwnd, pointerof(desc), null, null, pointerof(@swap)), "CreateSwapChainForHwnd")
+    com(Proc(Void*, Void*, UInt32, Int32), slot(factory, 8)).call(factory, hwnd, 2_u32)
+    release(factory)
+    bind_buffer
+    @ctx_brush = new_brush(@ctx)
+    @target = @ctx
+    @brush = @ctx_brush
+  end
+
+  # The swap chain's back buffer, and a bitmap of its size as the context's target, at
+  # the window's DPI.
+  def bind_buffer : Nil
+    surface = null
+    # IDXGISwapChain::GetBuffer(0, IDXGISurface)
+    iid = guid(0xcafcb56c_u32, 0x6ac3_u16, 0x4889_u16, StaticArray[0xbf_u8, 0x47_u8, 0x9e_u8, 0x23_u8, 0xbb_u8, 0xd2_u8, 0x60_u8, 0xec_u8])
+    hr_fatal(com(Proc(Void*, UInt32, LibD2D::Guid*, Void**, Int32), slot(@swap, 9)).call(@swap, 0_u32, pointerof(iid), pointerof(surface)), "GetBuffer")
+    props = LibD2D::BitmapProps1.new
+    props.format = 87_u32
+    props.alpha_mode = 3_u32      # D2D1_ALPHA_MODE_IGNORE
+    props.dpi_x = 96_f32 * @density
+    props.dpi_y = 96_f32 * @density
+    props.options = 3_u32         # D2D1_BITMAP_OPTIONS_TARGET | CANNOT_DRAW
+    # ID2D1DeviceContext::CreateBitmapFromDxgiSurface
+    create = com(Proc(Void*, Void*, LibD2D::BitmapProps1*, Void**, Int32), slot(@ctx, 62))
+    hr_fatal(create.call(@ctx, surface, pointerof(props), pointerof(@bitmap)), "CreateBitmapFromDxgiSurface")
+    release(surface)
+    props.options = 1_u32         # D2D1_BITMAP_OPTIONS_TARGET
+    size = @pw.to_u32.to_u64 | (@ph.to_u32.to_u64 << 32)
+    # ID2D1DeviceContext::CreateBitmap(D2D1_SIZE_U, no data, pitch, props, out)
+    make = com(Proc(Void*, UInt64, Void*, UInt32, LibD2D::BitmapProps1*, Void**, Int32), slot(@ctx, 57))
+    hr_fatal(make.call(@ctx, size, null, 0_u32, pointerof(props), pointerof(@frame)), "CreateBitmap")
+    draw_into(@frame)
+    # The context draws at its own DPI, not the target bitmap's, and a new one
+    # starts at 96; set_density reaches only a context that already exists.
+    # ID2D1RenderTarget::SetDpi
+    com(Proc(Void*, Float32, Float32, Nil), slot(@ctx, 51)).call(@ctx, 96_f32 * @density, 96_f32 * @density)
+  end
+
+  # For a see-through window: draws into a pw x ph DIB with premultiplied alpha
+  # through a DC render target; end_frame hands it to UpdateLayeredWindow.
+  pub def attach_layered(hwnd : Void*, pw : Int32, ph : Int32) : Nil
+    @layered = true
+    @lhwnd = hwnd
+    @pw = pw < 1 ? 1 : pw
+    @ph = ph < 1 ? 1 : ph
+    # DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED
+    props = target_props(87_u32, 1_u32)
+    dc_target = null
+    # ID2D1Factory::CreateDCRenderTarget
+    create = com(Proc(Void*, LibD2D::RenderTargetProps*, Void**, Int32), slot(@factory, 16))
+    hr_fatal(create.call(@factory, pointerof(props), pointerof(dc_target)), "CreateDCRenderTarget")
+    @ltarget = dc_target
+    @target = dc_target
+    @brush = new_brush(dc_target)
+    bind_layered
+  end
+
+  # A new DIB of the current size, bound to the layered target.
+  def bind_layered : Nil
+    free_dib
+    screen = LibWin.GetDC(null)
+    @lmem = LibWin.CreateCompatibleDC(screen)
+    LibWin.ReleaseDC(null, screen)
+    bmi = LibWin::BitmapInfoHeader.new
+    bmi.size = 40_u32
+    bmi.width = @pw
+    bmi.height = -@ph
+    bmi.planes = 1_u16
+    bmi.bit_count = 32_u16
+    bits = null
+    @ldib = LibWin.CreateDIBSection(@lmem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+    win_fatal("CreateDIBSection") if @ldib.address == 0
+    @lbits = bits
+    @lold = LibWin.SelectObject(@lmem, @ldib)
+    r = LibWin::RectI.new
+    r.right = @pw
+    r.bottom = @ph
+    # ID2D1DCRenderTarget::BindDC
+    hr_fatal(com(Proc(Void*, Void*, LibWin::RectI*, Int32), slot(@ltarget, 57)).call(@ltarget, @lmem, pointerof(r)), "BindDC")
+  end
+
+  def free_dib : Nil
+    return if @lmem.address == 0
+    LibWin.SelectObject(@lmem, @lold)
+    LibWin.DeleteObject(@ldib)
+    LibWin.DeleteDC(@lmem)
+    @lmem = @ldib = @lold = @lbits = null
+  end
+
+  # Hands the DIB to Windows: its alpha decides what shows through, and where the
+  # pointer passes through (alpha 0).
+  def update_layered : Nil
+    size = LibWin::SizeI.new
+    size.cx = @pw
+    size.cy = @ph
+    src = LibWin::Point.new
+    blend = LibWin::BlendFunction.new
+    blend.alpha = 255_u8
+    blend.format = 1_u8
+    LibWin.UpdateLayeredWindow(@lhwnd, null, Pointer(LibWin::Point).new(0_u64), pointerof(size), @lmem, pointerof(src), 0_u32, pointerof(blend), ULW_ALPHA)
+  end
+
+  # Alpha of the last presented pixel at device x, y; -1 when not see-through.
+  pub def layered_alpha(x : Int32, y : Int32) : Int32
+    return -1 if @lbits.address == 0
+    return -1 if x < 0 || y < 0 || x >= @pw || y >= @ph
+    (@lbits.as(UInt32*)[y * @pw + x] >> 24).to_i32
+  end
+
+  def drop_layered : Nil
+    return if @ltarget.address == 0
+    drop_images
+    free_dib
+    release(@brush)
+    release(@ltarget)
+    @brush = @target = @ltarget = null
+  end
+
+  pub def clear_transparent(r : Rect) : Nil
+    push_clip(r)
+    cf = LibD2D::ColorF.new
+    # ID2D1RenderTarget::Clear
+    com(Proc(Void*, LibD2D::ColorF*, Nil), slot(@target, 47)).call(@target, pointerof(cf))
+    pop_clip
+  end
+
+  # Physical pixel size of the window's client area.
+  pub def resize(pw : Int32, ph : Int32) : Nil
+    @w = pw / @density
+    @h = ph / @density
+    pw = 1 if pw < 1
+    ph = 1 if ph < 1
+    return unless attached?
+    return if pw == @pw && ph == @ph
+    @pw = pw
+    @ph = ph
+    if @layered
+      bind_layered
+      return
+    end
+    # The buffers can be resized only once nothing refers to them.
+    draw_into(null)
+    release(@frame)
+    release(@bitmap)
+    @frame = @bitmap = null
+    # IDXGISwapChain::ResizeBuffers(keep count, w, h, keep format, flags)
+    hr_fatal(com(Proc(Void*, UInt32, UInt32, UInt32, UInt32, UInt32, Int32), slot(@swap, 13)).call(@swap, 0_u32, pw.to_u32, ph.to_u32, 0_u32, 0_u32), "ResizeBuffers")
+    bind_buffer
+  end
+
+  # ID2D1DeviceContext::SetTarget
+  def draw_into(bitmap : Void*) : Nil
+    com(Proc(Void*, Void*, Nil), slot(@ctx, 74)).call(@ctx, bitmap)
+  end
+
+  # When the window moves to a display with a different scale.
+  pub def set_density(d : Float32) : Nil
+    return if d == @density
+    @density = d
+    return unless attached?
+    # ID2D1RenderTarget::SetDpi
+    t = @layered ? @ltarget : @ctx
+    com(Proc(Void*, Float32, Float32, Nil), slot(t, 51)).call(t, 96_f32 * d, 96_f32 * d)
+  end
+
+  pub def begin_frame : Nil
+    @clips.clear
+    # ID2D1RenderTarget::BeginDraw
+    com(Proc(Void*, Nil), slot(@target, 48)).call(@target)
+    # The target may be new (a resize, a lost device): crisp until a curve asks.
+    com(Proc(Void*, UInt32, Nil), slot(@target, 32)).call(@target, ALIASED)
+    @smooth = false
+  end
+
+  # Ends the frame and, on the window, presents it. False when the device was lost:
+  # everything must be recreated (`attach`).
+  pub def end_frame : Bool
+    until @clips.empty?
+      pop_clip
+    end
+    t1 = t2 = 0_u64
+    # ID2D1RenderTarget::EndDraw
+    hr = com(Proc(Void*, UInt64*, UInt64*, Int32), slot(@target, 49)).call(@target, pointerof(t1), pointerof(t2))
+    # Compare addresses: `==` on two Void* is not pointer equality in iyi.
+    on_window = @target.address == @ctx.address
+    on_layered = @layered && @target.address == @ltarget.address
+    if @lose_device && (on_window || on_layered)
+      @lose_device = false
+      hr = D2DERR_RECREATE_TARGET
+    end
+    if hr == D2DERR_RECREATE_TARGET && on_window
+      drop_target
+      return false
+    end
+    if on_layered
+      if hr == D2DERR_RECREATE_TARGET
+        drop_layered
+        return false
+      end
+      hr_fatal(hr, "EndDraw")
+      update_layered
+      return true
+    end
+    hr_fatal(hr, "EndDraw")
+    return true unless on_window
+    hr = present
+    if hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
+      drop_target
+      return false
+    end
+    hr_fatal(hr, "Present1")
+    true
+  end
+
+  # Copies the frame to the back buffer and shows it, whole. Given only a dirty rect,
+  # DXGI takes the rest from the buffer shown last, and a driver's colour filter
+  # (NVIDIA's RTX Dynamic Vibrance) has painted over that one: it would do so again in
+  # every frame, and the colours drift.
+  def present : Int32
+    # ID2D1Bitmap::CopyFromBitmap(to the top left, source, all of it)
+    hr = com(Proc(Void*, Void*, Void*, Void*, Int32), slot(@bitmap, 8)).call(@bitmap, null, @frame, null)
+    hr < 0 ? hr : show_buffer
+  end
+
+  def show_buffer : Int32
+    params = LibD2D::PresentParams.new
+    # IDXGISwapChain1::Present1(sync interval 0: no vsync wait, like SDL_Renderer's default)
+    com(Proc(Void*, UInt32, UInt32, LibD2D::PresentParams*, Int32), slot(@swap, 22)).call(@swap, 0_u32, 0_u32, pointerof(params))
+  end
+
+  # Test hook: the next frame on the window ends as if the GPU device had been lost
+  # (EndDraw returning D2DERR_RECREATE_TARGET), which cannot be caused on demand.
+  pub def lose_device : Nil
+    @lose_device = true
+  end
+
+  # Is a `lose_device` still waiting for its frame?
+  pub def losing_device? : Bool
+    @lose_device
+  end
+
+  # Test hook: shows a buffer painted over in `c`, as a driver's colour filter (NVIDIA's
+  # RTX Dynamic Vibrance) paints over each one it shows.
+  pub def paint_over(c : Color) : Nil
+    draw_into(@bitmap)
+    begin_frame
+    fill_rect(Rect.new(0_f32, 0_f32, @w, @h), c)
+    t1 = t2 = 0_u64
+    # ID2D1RenderTarget::EndDraw
+    hr_fatal(com(Proc(Void*, UInt64*, UInt64*, Int32), slot(@target, 49)).call(@target, pointerof(t1), pointerof(t2)), "EndDraw")
+    draw_into(@frame)
+    hr_fatal(show_buffer, "Present1")
+  end
+
+  # Draws what the block draws into a memory bitmap of pw x ph pixels and saves it as
+  # a BMP; returns the pixels (0xFFRRGGBB, rows top to bottom). The window's target
+  # cannot be read back, so a DC render target is used.
+  pub def capture(path : String, pw : Int32, ph : Int32, & : -> Nil) : Array(UInt32)
+    screen = LibWin.GetDC(null)
+    mem = LibWin.CreateCompatibleDC(screen)
+    LibWin.ReleaseDC(null, screen)
+    bmi = LibWin::BitmapInfoHeader.new
+    bmi.size = 40_u32
+    bmi.width = pw
+    bmi.height = -ph
+    bmi.planes = 1_u16
+    bmi.bit_count = 32_u16
+    bits = null
+    dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+    win_fatal("CreateDIBSection") if dib.address == 0
+    old = LibWin.SelectObject(mem, dib)
+    # DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE
+    props = target_props(87_u32, 3_u32)
+    dc_target = null
+    # ID2D1Factory::CreateDCRenderTarget
+    create = com(Proc(Void*, LibD2D::RenderTargetProps*, Void**, Int32), slot(@factory, 16))
+    hr_fatal(create.call(@factory, pointerof(props), pointerof(dc_target)), "CreateDCRenderTarget")
+    r = LibWin::RectI.new
+    r.right = pw
+    r.bottom = ph
+    # ID2D1DCRenderTarget::BindDC
+    hr_fatal(com(Proc(Void*, Void*, LibWin::RectI*, Int32), slot(dc_target, 57)).call(dc_target, mem, pointerof(r)), "BindDC")
+    prev_target = @target
+    prev_brush = @brush
+    @target = dc_target
+    @brush = new_brush(dc_target)
+    # A bitmap belongs to the target that made it: the window's stay for later.
+    window_images = @images
+    @images = ImageCache.new
+    begin_frame
+    yield
+    end_frame
+    drop_images
+    @images = window_images
+    save_bmp(path, bits.as(UInt32*), pw, ph)
+    px = bits.as(UInt32*)
+    pixels = Array(UInt32).new(pw * ph) { |i| px[i] }
+    release(@brush)
+    release(dc_target)
+    @target = prev_target
+    @brush = prev_brush
+    LibWin.SelectObject(mem, old)
+    LibWin.DeleteObject(dib)
+    LibWin.DeleteDC(mem)
+    pixels
+  end
+
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    color(c)
+    smooth(false)
+    rf = rectf(r.x, r.y, r.x + r.w, r.y + r.h)
+    # ID2D1RenderTarget::FillRectangle
+    com(Proc(Void*, LibD2D::RectF*, Void*, Nil), slot(@target, 17)).call(@target, pointerof(rf), @brush)
+  end
+
+  # One device pixel wide, inside r (as SDL_RenderRect draws it).
+  pub def stroke_rect(r : Rect, c : Color) : Nil
+    color(c)
+    smooth(false)
+    px = 1_f32 / @density
+    half = px / 2
+    rf = rectf(r.x + half, r.y + half, r.x + r.w - half, r.y + r.h - half)
+    # ID2D1RenderTarget::DrawRectangle
+    com(Proc(Void*, LibD2D::RectF*, Void*, Float32, Void*, Nil), slot(@target, 16)).call(@target, pointerof(rf), @brush, px, null)
+  end
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    color(c)
+    rad = Canvas.corner(r, radius)
+    smooth(rad > 0)
+    rr = rounded(r.x, r.y, r.x + r.w, r.y + r.h, rad)
+    # ID2D1RenderTarget::FillRoundedRectangle
+    com(Proc(Void*, LibD2D::RoundedRect*, Void*, Nil), slot(@target, 19)).call(@target, pointerof(rr), @brush)
+  end
+
+  # One device pixel wide, inside r, as stroke_rect.
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    color(c)
+    px = 1_f32 / @density
+    half = px / 2
+    rad = Canvas.corner(r, radius) - half
+    smooth(rad > 0)
+    rr = rounded(r.x + half, r.y + half, r.x + r.w - half, r.y + r.h - half, rad < 0 ? 0_f32 : rad)
+    # ID2D1RenderTarget::DrawRoundedRectangle
+    com(Proc(Void*, LibD2D::RoundedRect*, Void*, Float32, Void*, Nil), slot(@target, 18)).call(@target, pointerof(rr), @brush, px, null)
+  end
+
+  # `width` units wide, inside r.
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color, width : Float32) : Nil
+    return unless width > 0
+    return stroke_round_rect(r, radius, c) if width == 1
+    w = Math.min(width, Math.min(r.w, r.h) / 2)
+    color(c)
+    half = w / 2
+    rad = Canvas.corner(r, radius) - half
+    smooth(rad > 0)
+    rr = rounded(r.x + half, r.y + half, r.x + r.w - half, r.y + r.h - half, rad < 0 ? 0_f32 : rad)
+    # ID2D1RenderTarget::DrawRoundedRectangle
+    com(Proc(Void*, LibD2D::RoundedRect*, Void*, Float32, Void*, Nil), slot(@target, 18)).call(@target, pointerof(rr), @brush, w, null)
+  end
+
+  # Anti-aliased shapes from here (curves, slants) or crisp ones (square edges).
+  def smooth(on : Bool) : Nil
+    return if on == @smooth
+    @smooth = on
+    # ID2D1RenderTarget::SetAntialiasMode
+    com(Proc(Void*, UInt32, Nil), slot(@target, 32)).call(@target, on ? SMOOTH : ALIASED)
+  end
+
+  def rounded(l : Float32, t : Float32, r : Float32, b : Float32, rad : Float32) : LibD2D::RoundedRect
+    x = LibD2D::RoundedRect.new
+    x.left = l
+    x.top = t
+    x.right = r
+    x.bottom = b
+    x.rx = rad
+    x.ry = rad
+    x
+  end
+
+  # One device pixel wide, through the centres of the pixels it names.
+  pub def line(x1 : Float32, y1 : Float32, x2 : Float32, y2 : Float32, c : Color) : Nil
+    color(c)
+    px = 1_f32 / @density
+    half = px / 2
+    smooth(x1 != x2 && y1 != y2)
+    # ID2D1RenderTarget::DrawLine
+    com(Proc(Void*, UInt64, UInt64, Void*, Float32, Void*, Nil), slot(@target, 15)).call(@target, point(x1 + half, y1 + half), point(x2 + half, y2 + half), @brush, px, null)
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+    text(x, y, s, c, Font.new)
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, font : Font) : Nil
+    return if s.empty?
+    color(c)
+    t = layout(s, font)
+    # Snapped to whole pixels so glyphs are not shifted by a fraction.
+    ox = (x * @density).round / @density
+    oy = (y * @density).round / @density
+    # ID2D1RenderTarget::DrawTextLayout
+    com(Proc(Void*, UInt64, Void*, Void*, UInt32, Nil), slot(@target, 28)).call(@target, point(ox, oy), t.layout, @brush, 0_u32)
+  end
+
+  pub def forget_image(img : Image) : Nil
+    @images.delete(img) { |v| release(v) }
+  end
+
+  pub def draw_image(img : Image, r : Rect) : Nil
+    bmp = bitmap(img)
+    return if bmp.address == 0
+    rf = rectf(r.x, r.y, r.x + r.w, r.y + r.h)
+    # ID2D1RenderTarget::DrawBitmap(bitmap, dest, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, whole source)
+    # shortcut: linear, the best a DC render target has; an image much larger than r
+    # looks a little rough. ID2D1DeviceContext's cubic mode would need two paths.
+    draw = com(Proc(Void*, Void*, LibD2D::RectF*, Float32, UInt32, LibD2D::RectF*, Nil), slot(@target, 26))
+    draw.call(@target, bmp, pointerof(rf), 1_f32, 1_u32, Pointer(LibD2D::RectF).new(0_u64))
+  end
+
+  # The target's bitmap of img, made on first use; null if Direct2D refused it
+  # (larger than the device allows, say): nothing is drawn then.
+  def bitmap(img : Image) : Void*
+    if b = @images[img]
+      return b
+    end
+    props = LibD2D::BitmapProps.new
+    props.format = 87_u32         # DXGI_FORMAT_B8G8R8A8_UNORM
+    props.alpha_mode = 1_u32      # D2D1_ALPHA_MODE_PREMULTIPLIED
+    props.dpi_x = 96_f32
+    props.dpi_y = 96_f32
+    size = img.width.to_u32.to_u64 | (img.height.to_u32.to_u64 << 32)
+    made = null
+    # ID2D1RenderTarget::CreateBitmap(D2D1_SIZE_U, data, pitch, props, out)
+    create = com(Proc(Void*, UInt64, Void*, UInt32, LibD2D::BitmapProps*, Void**, Int32), slot(@target, 4))
+    return null if create.call(@target, size, img.bgra.to_unsafe.as(Void*), (img.width * 4).to_u32, pointerof(props), pointerof(made)) < 0
+    @images.put(img, made) { |v| release(v) }
+    made
+  end
+
+  def drop_images : Nil
+    @images.clear { |v| release(v) }
+  end
+
+  pub def measure(s : String) : Size
+    layout(s).size
+  end
+
+  pub def measure(s : String, font : Font) : Size
+    layout(s, font).size
+  end
+
+  pub def line_height : Float32
+    @line_h
+  end
+
+  pub def line_height(font : Font) : Float32
+    return @line_h if font.default?
+    key = {font.size, font.bold}
+    if h = @heights[key]?
+      return h
+    end
+    h = layout(" ", font).size.h
+    @heights[key] = h
+    h
+  end
+
+  pub def push_clip(r : Rect) : Nil
+    c = @clips.empty? ? r : @clips.last.intersect(r)
+    @clips << c
+    d = @density
+    # Rounded outward: a half pixel at the edge must not be clipped.
+    rf = rectf((c.x * d).floor / d, (c.y * d).floor / d, ((c.x + c.w) * d).ceil / d, ((c.y + c.h) * d).ceil / d)
+    # ID2D1RenderTarget::PushAxisAlignedClip
+    com(Proc(Void*, LibD2D::RectF*, UInt32, Nil), slot(@target, 45)).call(@target, pointerof(rf), ALIASED)
+  end
+
+  pub def pop_clip : Nil
+    return if @clips.empty?
+    @clips.pop
+    # ID2D1RenderTarget::PopAxisAlignedClip
+    com(Proc(Void*, Nil), slot(@target, 46)).call(@target)
+  end
+
+  pub def visible?(r : Rect) : Bool
+    return r.overlaps?(@clips.last) unless @clips.empty?
+    r.overlaps?(Rect.new(0_f32, 0_f32, @w, @h))
+  end
+
+  pub def close : Nil
+    @layouts.each_value { |t| release(t.layout) }
+    @layouts.clear
+    drop_layered
+    drop_target
+    release(@format)
+    @formats.each_value { |f| release(f) }
+    @formats.clear
+    release(@fonts)
+    unless @font_loader.address == 0
+      # IDWriteFactory::UnregisterFontFileLoader
+      com(Proc(Void*, Void*, Int32), slot(@dwrite, 14)).call(@dwrite, @font_loader)
+      release(@font_loader)
+    end
+    release(@dwrite)
+    release(@factory)
+    @format = @fonts = @font_loader = @dwrite = @factory = null
+  end
+
+  def drop_target : Nil
+    drop_images
+    release(@ctx_brush)
+    release(@frame)
+    release(@bitmap)
+    release(@ctx)
+    release(@swap)
+    # A window can have one flip-model swap chain; D3D frees the old one only after
+    # its pending work, which ClearState + Flush end now (a new one follows at once).
+    unless @d3d_context.address == 0
+      com(Proc(Void*, Nil), slot(@d3d_context, 110)).call(@d3d_context)
+      com(Proc(Void*, Nil), slot(@d3d_context, 111)).call(@d3d_context)
+    end
+    release(@d3d_context)
+    release(@d3d)
+    @ctx_brush = @frame = @bitmap = @ctx = @swap = @d3d_context = @d3d = null
+    @brush = @target = null
+  end
+
+  # IUnknown::QueryInterface; the platform is unusable without it.
+  def query(obj : Void*, iid : LibD2D::Guid, what : String) : Void*
+    out = null
+    hr_fatal(com(Proc(Void*, LibD2D::Guid*, Void**, Int32), slot(obj, 0)).call(obj, pointerof(iid), pointerof(out)), what)
+    out
+  end
+
+  def layout(s : String, font : Font = Font.new) : TextLayout
+    key = {s, font.size, font.bold}
+    # A hit moves to the end; the first entry is the one used least lately.
+    if t = @layouts.delete(key)
+      @layouts[key] = t
+      return t
+    end
+    if @layouts.size >= LAYOUT_CACHE_MAX
+      @layouts.each do |k, o|
+        release(o.layout)
+        @layouts.delete(k)
+        break
+      end
+    end
+    ws = wide(s)
+    tl = null
+    # IDWriteFactory::CreateTextLayout(text, length, format, max_w, max_h, out)
+    create = com(Proc(Void*, UInt16*, UInt32, Void*, Float32, Float32, Void**, Int32), slot(@dwrite, 18))
+    hr_fatal(create.call(@dwrite, ws.to_unsafe, (ws.size - 1).to_u32, format(font), 100000_f32, 100000_f32, pointerof(tl)), "CreateTextLayout")
+    m = LibDWrite::TextMetrics.new
+    # IDWriteTextLayout::GetMetrics
+    com(Proc(Void*, LibDWrite::TextMetrics*, Int32), slot(tl, 60)).call(tl, pointerof(m))
+    # Trailing spaces count, as they do in SDL_ttf (the caret sits after them).
+    t = TextLayout.new(tl, Size.new(m.width_trailing, m.height))
+    @layouts[key] = t
+    t
+  end
+
+  def new_brush(target : Void*) : Void*
+    # D2D1_ANTIALIAS_MODE_ALIASED for shapes; text keeps its own (ClearType/grayscale).
+    com(Proc(Void*, UInt32, Nil), slot(target, 32)).call(target, ALIASED)
+    c = LibD2D::ColorF.new
+    c.a = 1_f32
+    brush = null
+    # ID2D1RenderTarget::CreateSolidColorBrush
+    create = com(Proc(Void*, LibD2D::ColorF*, Void*, Void**, Int32), slot(target, 8))
+    hr_fatal(create.call(target, pointerof(c), null, pointerof(brush)), "CreateSolidColorBrush")
+    brush
+  end
+
+  def target_props(format : UInt32, alpha : UInt32) : LibD2D::RenderTargetProps
+    p = LibD2D::RenderTargetProps.new
+    p.format = format
+    p.alpha_mode = alpha
+    p.dpi_x = 96_f32 * @density
+    p.dpi_y = 96_f32 * @density
+    p
+  end
+
+  def color(c : Color) : Nil
+    cf = LibD2D::ColorF.new
+    cf.r = c.r / 255_f32
+    cf.g = c.g / 255_f32
+    cf.b = c.b / 255_f32
+    cf.a = c.a / 255_f32
+    # ID2D1SolidColorBrush::SetColor
+    com(Proc(Void*, LibD2D::ColorF*, Nil), slot(@brush, 8)).call(@brush, pointerof(cf))
+  end
+
+  def rectf(l : Float32, t : Float32, r : Float32, b : Float32) : LibD2D::RectF
+    x = LibD2D::RectF.new
+    x.left = l
+    x.top = t
+    x.right = r
+    x.bottom = b
+    x
+  end
+
+  @factory : Void*
+  @dwrite : Void*
+  @font_loader : Void*
+  @fonts : Void*
+  @format : Void*
+  @d3d : Void*
+  @d3d_context : Void*
+  @swap : Void*
+  # The swap chain's back buffer.
+  @bitmap : Void*
+  # What the window shows, kept from frame to frame: the context's target.
+  @frame : Void*
+  # The device context drawing into the window.
+  @ctx : Void*
+  @ctx_brush : Void*
+  # Swap chain size in device pixels.
+  @pw : Int32
+  @ph : Int32
+  @target : Void*
+  @brush : Void*
+  @w : Float32
+  @h : Float32
+  @line_h : Float32
+  @clips : Array(Rect)
+  @smooth : Bool = false
+  @layouts : Hash(Tuple(String, Float32, Bool), TextLayout)
+  # Formats of fonts other than the default, and their line heights.
+  @formats : Hash(Tuple(Float32, Bool), Void*)
+  @heights : Hash(Tuple(Float32, Bool), Float32)
+  # Bitmaps made on @target, by image.
+  @images : ImageCache
+  @lose_device : Bool
+  @layered : Bool
+  @ltarget : Void*
+  @lhwnd : Void*
+  @lmem : Void*
+  @ldib : Void*
+  @lold : Void*
+  @lbits : Void*
+end
+
+# shortcut: iyi has no rescue; a failed COM call at this level means the platform is
+# unusable, so the program exits with the HRESULT (as sdl_fatal does for SDL).
+pub def hr_fatal(hr : Int32, why : String) : Nil
+  return if hr >= 0
+  Report.platform("d2d", why, "HRESULT 0x#{hr.unsafe_to_u32.to_s(16)}")
+  STDERR.puts "kilim: #{why}: HRESULT 0x#{hr.unsafe_to_u32.to_s(16)}"
+  exit 1
+end
+
+pub def win_fatal(why : String) : NoReturn
+  code = LibWin.GetLastError
+  Report.platform("win32", why, "error 0x#{code.to_s(16)}")
+  STDERR.puts "kilim: #{why}: error #{code}"
+  exit 1
+end

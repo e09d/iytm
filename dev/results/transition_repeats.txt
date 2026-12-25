@@ -1,0 +1,24 @@
+song 2 followed on with 153 ms of song 1 still queued
+song 3 followed on with 133 ms of song 2 still queued
+song 2 faded in over 973 ms
+song 3 faded in over 980 ms
+three songs: 9061 ms back to back, 7143 ms with a 1 s crossfade
+fade check ok
+simulated frames 768360
+0
+song 2 followed on with 133 ms of song 1 still queued
+song 3 followed on with 153 ms of song 2 still queued
+song 2 faded in over 973 ms
+song 3 faded in over 980 ms
+three songs: 9099 ms back to back, 7045 ms with a 1 s crossfade
+fade check ok
+simulated frames 768360
+0
+song 2 followed on with 133 ms of song 1 still queued
+song 3 followed on with 153 ms of song 2 still queued
+song 2 faded in over 973 ms
+song 3 faded in over 980 ms
+three songs: 9067 ms back to back, 7022 ms with a 1 s crossfade
+fade check ok
+simulated frames 768360
+0

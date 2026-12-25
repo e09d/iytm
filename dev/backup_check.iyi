@@ -1,3 +1,4 @@
+# Modified for the iytm macOS port, December 2026.
 module dev/backup_check
 
 import std/file::{File}
@@ -300,11 +301,11 @@ end
 
 def refused(dir : String) : String?
   Dir.mkdir_p("#{dir}/in the way.json/x")
-  ["#{dir}/in the way.json", "#{dir}/a file/b.json", "Q:/none/b.json", "#{dir}/no*pe.json"].each do |at|
+  ["#{dir}/in the way.json", "#{dir}/a file/b.json", "/dev/null/none/b.json", "#{dir}/#{"x" * 260}.json"].each do |at|
     w = Iytm::Backup.write(at, "{}")
     return "a backup to #{at}: #{w.problem.inspect}" unless w.problem == "backup_unsaved\t#{at}" && w.saving
   end
-  ["#{dir}/in the way.json", "#{dir}/none.json", "Q:/none/b.json"].each do |at|
+  ["#{dir}/in the way.json", "#{dir}/none.json", "/dev/null/none/b.json"].each do |at|
     r = Iytm::Backup.read(at)
     return "a backup from #{at}: #{r.problem.inspect}" unless r.problem == "backup_unread\t#{File.basename(at)}" && r.text.empty?
   end
