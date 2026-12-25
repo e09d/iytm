@@ -64,6 +64,21 @@ The signed 1.0.3 application contains 3,257,832 bytes, an increase of 16,597 byt
 
 The independent Linux verifier in macos/VerifyBundle.py checks the SHA256 code pages, three special slots and all resource seals. rcodesign signs the bundle. Its standalone verify command expects a CMS object even for an ad hoc signature. Native Apple verification remains necessary. Measure.command runs codesign in strict mode on the Mac. This build has no Developer ID or Apple notarisation.
 
+## Physical Mac smoke test and initial measurements (25 December 2026)
+
+On an Apple Silicon Mac, the independent preview passed all nine native smoke-test steps (`bash macos/Measure.command verify`), using only the local synthetic 440 Hz test fixture and isolated temporary data.
+
+The visible home screen showed 0.0% CPU in six five-second samples and approximately 89 MB in the process memory column. That column was not the footprint metric used in the playback benchmark.
+
+The six-minute playback run did not satisfy the visibility constraint throughout: the window became hidden during the last nine samples. The entire run is therefore invalid as a controlled comparison. The separately inspected segments were:
+
+| Segment | Valid samples | Mean CPU (% of one core) | Median physical footprint |
+| --- | ---: | ---: | ---: |
+| Visible playback, after warm-up | 51 | 7.85% | 140.45 MB |
+| Hidden playback | 9 | 4.71% | 98.77 MB |
+
+Playback position advanced throughout the hidden segment. These are preliminary observations, not a matched A/B benchmark, and they do not establish an improvement over 1.0.2 or over any other macOS port. The 2% playback CPU and approximately 50 MB footprint goals have not been reached. Hardware controls, output changes, full-screen behaviour and a second display remain to be checked.
+
 ## Manual acceptance on a Mac
 
 1. Use the local fixture queue. Drag a track and switch between gapless playback and a short crossfade. Seek while playing and while paused.
